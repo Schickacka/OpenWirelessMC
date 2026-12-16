@@ -20,15 +20,18 @@ namespace openmc
         uint8_t DRAM_ATTR SPDR = 0xFF;
         bool DRAM_ATTR selected = false;
         bool DRAM_ATTR enabled = false; // AVR artifact(SPSR), contemplate the existance of this
+        volatile bool DRAM_ATTR interrupt_installed = false;
         uint8_t DRAM_ATTR last_abort_reason = 0;
         volatile uint32_t DRAM_ATTR sel_glitch_count = 0;
 
         void IRAM_ATTR ActiveMode()
         {
+            // Set the level HIGH first, then enable the push-pull drivers.
+            // Enabling first briefly drives the pins at whatever level the
+            // output latch still holds (ACK low = a false ACK glitch).
+            REG_WRITE(GPIO_OUT1_W1TS_REG, (kMISO_Bitmask | kACK_Bitmask));
             // Enable MISO and ACK pins (Push-Pull 3.3V)
             REG_WRITE(GPIO_ENABLE1_W1TS_REG, (kMISO_Bitmask | kACK_Bitmask));
-            // Set MISO and ACK pins HIGH
-            REG_WRITE(GPIO_OUT1_W1TS_REG, (kMISO_Bitmask | kACK_Bitmask));
         }
 
         void IRAM_ATTR Disable()
@@ -60,6 +63,8 @@ namespace openmc
                 gpio_config(&io_conf);
             }
 
+            // SEL IRQ must stay masked until InstallInterrupt()+arming.
+            GPIO.pin[kSEL_Pin].int_ena = 0;
             PassiveMode();
         }
 
@@ -121,8 +126,18 @@ namespace openmc
             // Quietly listen on SPI
             PassiveMode();
 
-            // Re-Enable SPI if previously set to Disable(ignore mode)
-            Enable();
+            // Re-enable SPI if previously set to Disable(ignore mode), but
+            // never resurrect it after Core 0 disabled emulation: the
+            // desired flag is Core 0's intent, written before the state.
+            __sync_synchronize();
+            if (sio::desired_memory_card_enabled && sio::memory_card_enabled)
+            {
+                Enable();
+            }
+            else
+            {
+                enabled = false;
+            }
 
             // If we exited early (e.g. Controller poll 0x01) while SEL is still LOW,
             // wait for the transaction to finish and SEL to go HIGH so crosstalk on SEL
@@ -157,10 +172,16 @@ namespace openmc
             io_conf.pull_down_en = GPIO_PULLDOWN_DISABLE;
             io_conf.pull_up_en = GPIO_PULLUP_DISABLE; // GPIO35 is input-only: it has no internal pull-up (the console drives SEL)
             gpio_config(&io_conf);
-            GPIO.pin[kSEL_Pin].int_ena = BIT(0);
+            // Hook and routing only: the pin IRQ stays masked until main()
+            // arms it after the stall and Core 1 are up (final step of the
+            // boot sequence, via SetMemoryCardEmulation()).
+            GPIO.pin[kSEL_Pin].int_ena = 0;
 
             _xt_intexc_hooks[2] = (void *)&InterruptHandler;
             intr_matrix_set(1, ETS_GPIO_INTR_SOURCE, 19);
+            __sync_synchronize();
+            interrupt_installed = true;
+            __sync_synchronize();
         }
     } // spi
 } // openmc

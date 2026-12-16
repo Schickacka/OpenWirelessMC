@@ -88,6 +88,7 @@ namespace openmc
             // This can be overridden by uploading file with same name
             static esp_err_t index_html_get_handler(httpd_req_t *req)
             {
+                httpd_resp_set_hdr(req, "X-Content-Type-Options", "nosniff");
                 httpd_resp_set_status(req, "307 Temporary Redirect");
                 httpd_resp_set_hdr(req, "Location", "/");
                 httpd_resp_send(req, NULL, 0); // Response body can be empty
@@ -200,12 +201,21 @@ namespace openmc
                 }
             }
 
+            // Disable MIME sniffing on responses that carry SD/user content
+            // or generated HTML, so a stored file cannot be reinterpreted
+            // as a page in the device origin. Must be set before the body.
+            static void set_security_headers(httpd_req_t *req)
+            {
+                httpd_resp_set_hdr(req, "X-Content-Type-Options", "nosniff");
+            }
+
             // Send HTTP response with a run-time generated html consisting of
             // a list of all files and folders under the requested path.
             // In case of SPIFFS this returns empty list when path is any
             // string other than '/', since SPIFFS doesn't support directories
             static esp_err_t http_resp_dir_html(httpd_req_t *req, const char *dirpath)
             {
+                set_security_headers(req);
                 char entrypath[FILE_PATH_MAX];
                 char temp_dirpath[FILE_PATH_MAX];
                 char entrysize[16];
@@ -300,9 +310,12 @@ namespace openmc
 #else
                         bool is_dir = (entry->d_type == DT_DIR);
 #endif
-                        // Ignore Windows system folder, internal config.txt, and titles database
+                        // Ignore Windows system folder, internal config.txt
+                        // (including the .imported legacy copy holding the
+                        // old Wi-Fi password), and titles database
                         if ((strcmp(entry->d_name, "System Volume Information") == 0 && is_dir) ||
                             (strcasecmp(entry->d_name, "config.txt") == 0) ||
+                            (strcasecmp(entry->d_name, "config.txt.imported") == 0) ||
                             (strcasecmp(entry->d_name, "titles.db") == 0))
                         {
                             continue;
@@ -403,12 +416,17 @@ namespace openmc
 
                             if (!has_mc)
                             {
-                                httpd_resp_sendstr_chunk(req, "<button type=\"button\" class=\"btn btn-red\" onclick=\"deleteEmptyFolder('");
+                                // Both arguments travel percent-encoded and are
+                                // decoded in JS: a folder name can never break
+                                // out of the JS string (the old version spliced
+                                // the HTML-escaped name in, and &#39; decodes
+                                // back to a quote before the script compiles).
+                                httpd_resp_sendstr_chunk(req, "<button type=\"button\" class=\"btn btn-red\" onclick=\"deleteEmptyFolder(decodeURIComponent('");
                                 send_url_encoded(req, url_prefix, true);
                                 send_url_encoded(req, entry->d_name, false);
-                                httpd_resp_sendstr_chunk(req, "', '");
-                                send_html_escaped(req, entry->d_name);
-                                httpd_resp_sendstr_chunk(req, "')\">● Excluir</button>");
+                                httpd_resp_sendstr_chunk(req, "'), decodeURIComponent('");
+                                send_url_encoded(req, entry->d_name, false);
+                                httpd_resp_sendstr_chunk(req, "'))\">● Excluir</button>");
                             }
 
                             httpd_resp_sendstr_chunk(req, "</div></td></tr>\n");
@@ -430,7 +448,8 @@ namespace openmc
                             httpd_resp_sendstr_chunk(req, "</a></td><td>");
                             if (is_mc) {
                                 if (entry_stat.st_size > (128 * 1024)) {
-                                    httpd_resp_sendstr_chunk(req, "<span class=\"tag tag-mc\" style=\"background:#9c27b0;\">Save PS2</span>");
+                                    // Stored only: emulation is PS1 128 KiB only.
+                                    httpd_resp_sendstr_chunk(req, "<span class=\"tag tag-mc\" style=\"background:#9c27b0;\">Arquivo &gt;128 KB</span>");
                                 } else {
                                     httpd_resp_sendstr_chunk(req, "<span class=\"tag tag-mc\">Save PS1</span>");
                                 }
@@ -512,13 +531,18 @@ namespace openmc
             /* Set HTTP response content type according to file extension */
             static esp_err_t set_content_type_from_file(httpd_req_t *req, const char *filename)
             {
+                set_security_headers(req);
                 if (IS_FILE_EXT(filename, ".pdf"))
                 {
                     return httpd_resp_set_type(req, "application/pdf");
                 }
                 else if (IS_FILE_EXT(filename, ".html"))
                 {
-                    return httpd_resp_set_type(req, "text/html");
+                    // User files from the SD card are never rendered inline
+                    // in the device origin: force a download as a generic
+                    // binary (stored-XSS via a planted .html page).
+                    httpd_resp_set_hdr(req, "Content-Disposition", "attachment");
+                    return httpd_resp_set_type(req, "application/octet-stream");
                 }
                 else if (IS_FILE_EXT(filename, ".jpeg"))
                 {
@@ -549,7 +573,12 @@ namespace openmc
                 }
                 const char *last_slash = strrchr(path, '/');
                 const char *basename = last_slash ? (last_slash + 1) : path;
-                return (strcasecmp(basename, "config.txt") == 0);
+                // config.txt.imported is the legacy copy moved aside after
+                // the one-time NVS import; it still holds the old Wi-Fi
+                // password in clear text, so it gets exactly the same
+                // protection (nothing is deleted, just never listed/served).
+                return (strcasecmp(basename, "config.txt") == 0 ||
+                        strcasecmp(basename, "config.txt.imported") == 0);
             }
 
             static void json_escape_string(const char *in, char *out, size_t out_size)
@@ -717,16 +746,11 @@ namespace openmc
                     return http_resp_dir_html(req, filepath);
                 }
 
-                /* config.txt holds the Wi-Fi password: never serve it regardless of path format */
+                /* config.txt (and its .imported legacy copy) holds the Wi-Fi
+                 * password: never serve it regardless of path format */
                 if (is_protected_config_file(filepath))
                 {
                     httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Forbidden");
-                    return ESP_FAIL;
-                }
-
-                if (is_protected_config_file(filepath))
-                {
-                    httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Forbidden: config.txt cannot be deleted");
                     return ESP_FAIL;
                 }
 
@@ -815,7 +839,8 @@ static bool IsFsPathAllowed(const char *rel_path)
 
     const char *base_name = strrchr(rel_path, '/');
     base_name = (base_name != NULL) ? (base_name + 1) : rel_path;
-    if (strcasecmp(base_name, "config.txt") == 0 || strcasecmp(base_name, "titles.db") == 0)
+    if (strcasecmp(base_name, "config.txt") == 0 || strcasecmp(base_name, "config.txt.imported") == 0 ||
+        strcasecmp(base_name, "titles.db") == 0)
     {
         return false;
     }
@@ -859,6 +884,150 @@ static bool IsProtectedFolder(const char *rel_path)
            strcasecmp(rel_path, "MemoryCards/PS1") == 0 ||
            strcasecmp(rel_path, ".sd2psx") == 0 ||
            strcasecmp(rel_path, "games") == 0;
+}
+
+// ---- titles.db upload support -------------------------------------------------
+// The root titles.db can be replaced through /api/fs/put with a staging file
+// (/sdcard/titles.db.tmp), structural validation and an atomic-ish swap.
+// config.txt / config.txt.imported stay forbidden everywhere.
+static const size_t kTitlesDbMinBytes = 1024;
+static const size_t kTitlesDbMaxBytes = 2 * 1024 * 1024;
+
+// O(1) titles_version input: /api/status combines stat(size,mtime) with this
+// generation counter, bumped on every successful atomic replacement via
+// /api/fs/put. No full-file read (and no 1 KB CRC table) on the status path.
+static uint32_t g_titles_upload_gen = 0;
+
+static bool IsTitlesDbUploadPath(const char *rel_path)
+{
+    return rel_path != NULL && strcasecmp(rel_path, "titles.db") == 0;
+}
+
+// Validates a staged titles.db before it may replace the live one:
+//  - file size (and expected received length) within [1 KiB, 2 MiB]
+//  - no NUL byte anywhere in the content
+//  - at least one well-formed KEY=VALUE data line (comments/blank lines
+//    and the header are allowed around it)
+// Returns false and fills err on the first violation; never touches live DB.
+static bool ValidateTitlesDbFile(const char *path, uint32_t expected_len, char *err, size_t err_size)
+{
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode))
+    {
+        snprintf(err, err_size, "Arquivo temporario titles.db.tmp nao encontrado");
+        return false;
+    }
+    if (st.st_size < (off_t)kTitlesDbMinBytes || st.st_size > (off_t)kTitlesDbMaxBytes)
+    {
+        snprintf(err, err_size, "Tamanho invalido do titles.db (use entre 1 KB e 2 MB)");
+        return false;
+    }
+    if ((uint32_t)st.st_size != expected_len)
+    {
+        snprintf(err, err_size, "Tamanho recebido difere do anunciado");
+        return false;
+    }
+
+    FILE *f = fopen(path, "rb");
+    if (!f)
+    {
+        snprintf(err, err_size, "Nao foi possivel abrir titles.db.tmp");
+        return false;
+    }
+
+    uint8_t buf[512];
+    size_t n;
+    bool line_start = true;
+    char first_char = 0;
+    bool has_eq = false;
+    bool key_bad = false;
+    bool has_nul = false;
+    size_t key_chars = 0;
+    size_t value_chars = 0;
+    uint32_t valid_lines = 0;
+
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0)
+    {
+        for (size_t i = 0; i < n; i++)
+        {
+            unsigned char c = buf[i];
+            if (c == 0)
+            {
+                has_nul = true;
+                break;
+            }
+            if (c == '\r')
+            {
+                continue;
+            }
+            if (c == '\n')
+            {
+                if (!line_start && first_char != '#' && has_eq && !key_bad && key_chars > 0 && value_chars > 0)
+                {
+                    valid_lines++;
+                }
+                line_start = true;
+                first_char = 0;
+                has_eq = false;
+                key_bad = false;
+                key_chars = 0;
+                value_chars = 0;
+                continue;
+            }
+            if (line_start)
+            {
+                first_char = (char)c;
+                line_start = false;
+            }
+            if (!has_eq)
+            {
+                if (c == '=')
+                {
+                    has_eq = true;
+                }
+                else if (c == ' ' || c == '\t' || c < 0x20 || c > 0x7E)
+                {
+                    key_bad = true;
+                }
+                else
+                {
+                    key_chars++;
+                }
+            }
+            else if (c != ' ' && c != '\t')
+            {
+                value_chars++;
+            }
+        }
+        if (has_nul)
+        {
+            break;
+        }
+    }
+    bool read_err = ferror(f) != 0;
+    fclose(f);
+
+    if (has_nul)
+    {
+        snprintf(err, err_size, "titles.db contem byte nulo (0x00); arquivo invalido");
+        return false;
+    }
+    if (read_err)
+    {
+        snprintf(err, err_size, "Erro ao ler titles.db.tmp");
+        return false;
+    }
+    // Finalize a last line without trailing newline.
+    if (!line_start && first_char != '#' && has_eq && !key_bad && key_chars > 0 && value_chars > 0)
+    {
+        valid_lines++;
+    }
+    if (valid_lines == 0)
+    {
+        snprintf(err, err_size, "titles.db sem linhas validas no formato CHAVE=VALOR");
+        return false;
+    }
+    return true;
 }
 
 /* Handler to upload a file onto the server */
@@ -942,7 +1111,7 @@ static bool IsProtectedFolder(const char *rel_path)
                     remaining -= received;
                 }
 
-                if (err || total_got != (int)storage::kCardSizeBytes || fflush(fd) != 0)
+                if (err || total_got != (int)storage::kCardSizeBytes || fflush(fd) != 0 || fsync(fileno(fd)) != 0)
                 {
                     fclose(fd);
                     unlink(card_path);
@@ -950,7 +1119,6 @@ static bool IsProtectedFolder(const char *rel_path)
                     return ESP_FAIL;
                 }
 
-                fsync(fileno(fd));
                 fclose(fd);
 
                 storage::WriteFolderChannelName(storage::kUserCardsFolder, storage::kUserCardsFolder, target_ch, clean_name);
@@ -966,18 +1134,40 @@ static bool IsProtectedFolder(const char *rel_path)
 
                 if (match_count > 0)
                 {
-                    offset += snprintf(resp + offset, sizeof(resp) - offset,
-                        ",\"suggestion\":{\"id\":\"%s\",\"title\":\"%s\",\"folder\":\"%s\",\"confidence\":%.2f}",
-                        matches[0].id, matches[0].title, matches[0].folder, (float)matches[0].confidence / 100.0f);
-
-                    offset += snprintf(resp + offset, sizeof(resp) - offset, ",\"alternatives\":[");
-                    for (size_t i = 1; i < match_count; i++)
+                    // Lookup results come from titles.db: JSON-escape every
+                    // interpolated string (titles can contain quotes).
+                    char esc_id[96], esc_title[320], esc_folder[96];
+                    json_escape_string(matches[0].id, esc_id, sizeof(esc_id));
+                    json_escape_string(matches[0].title, esc_title, sizeof(esc_title));
+                    json_escape_string(matches[0].folder, esc_folder, sizeof(esc_folder));
+                    if (offset >= 0 && offset < (int)sizeof(resp))
                     {
                         offset += snprintf(resp + offset, sizeof(resp) - offset,
-                            "%s{\"id\":\"%s\",\"title\":\"%s\",\"folder\":\"%s\",\"confidence\":%.2f}",
-                            (i > 1 ? "," : ""), matches[i].id, matches[i].title, matches[i].folder, (float)matches[i].confidence / 100.0f);
+                            ",\"suggestion\":{\"id\":\"%s\",\"title\":\"%s\",\"folder\":\"%s\",\"confidence\":%.2f}",
+                            esc_id, esc_title, esc_folder, (float)matches[0].confidence / 100.0f);
                     }
-                    offset += snprintf(resp + offset, sizeof(resp) - offset, "]}");
+
+                    if (offset >= 0 && offset < (int)sizeof(resp))
+                    {
+                        offset += snprintf(resp + offset, sizeof(resp) - offset, ",\"alternatives\":[");
+                    }
+                    for (size_t i = 1; i < match_count; i++)
+                    {
+                        if (offset < 0 || offset >= (int)sizeof(resp))
+                        {
+                            break;
+                        }
+                        json_escape_string(matches[i].id, esc_id, sizeof(esc_id));
+                        json_escape_string(matches[i].title, esc_title, sizeof(esc_title));
+                        json_escape_string(matches[i].folder, esc_folder, sizeof(esc_folder));
+                        offset += snprintf(resp + offset, sizeof(resp) - offset,
+                            "%s{\"id\":\"%s\",\"title\":\"%s\",\"folder\":\"%s\",\"confidence\":%.2f}",
+                            (i > 1 ? "," : ""), esc_id, esc_title, esc_folder, (float)matches[i].confidence / 100.0f);
+                    }
+                    if (offset >= 0 && offset < (int)sizeof(resp))
+                    {
+                        offset += snprintf(resp + offset, sizeof(resp) - offset, "]}");
+                    }
                 }
                 else
                 {
@@ -1014,13 +1204,27 @@ static bool IsProtectedFolder(const char *rel_path)
                     return ESP_FAIL;
                 }
 
-                if (strcasecmp(filepath, storage::loaded_file_path) == 0)
+                if (is_protected_config_file(filepath))
                 {
-                    httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Cannot delete currently mounted card");
+                    httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Forbidden");
                     return ESP_FAIL;
                 }
 
-                unlink(filepath);
+                {
+                    // Re-check under the lock, immediately before unlink:
+                    // the card may have been mounted since any earlier look.
+                    storage::StorageLock lock;
+                    if (strcasecmp(filepath, storage::loaded_file_path) == 0)
+                    {
+                        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Cannot delete currently mounted card");
+                        return ESP_FAIL;
+                    }
+                    if (unlink(filepath) != 0)
+                    {
+                        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to delete file");
+                        return ESP_FAIL;
+                    }
+                }
                 char redirect_path[FILE_PATH_MAX];
                 strlcpy(redirect_path, filename, sizeof(redirect_path));
                 char *end_slash = strrchr(redirect_path, '/');
@@ -1102,6 +1306,35 @@ static bool IsProtectedFolder(const char *rel_path)
                 return ESP_OK;
             }
 
+            // Reads exactly `expected` bytes, looping over segmented
+            // deliveries and bounded socket timeouts. Form handlers must
+            // never parse a partial body as if it were complete (a split
+            // password, for instance, would otherwise be saved truncated).
+            static bool recv_exact(httpd_req_t *req, char *out, int expected)
+            {
+                int got_total = 0;
+                int timeouts = 0;
+                while (got_total < expected)
+                {
+                    int got = httpd_req_recv(req, out + got_total, (size_t)(expected - got_total));
+                    if (got == HTTPD_SOCK_ERR_TIMEOUT)
+                    {
+                        if (++timeouts > 10)
+                        {
+                            return false;
+                        }
+                        continue;
+                    }
+                    if (got <= 0)
+                    {
+                        return false;
+                    }
+                    timeouts = 0;
+                    got_total += got;
+                }
+                return true;
+            }
+
             static bool GetFormField(const char *body, const char *key, char *out_val, size_t out_len)
             {
                 if (!body || !key || !out_val || out_len == 0)
@@ -1141,13 +1374,12 @@ static bool IsProtectedFolder(const char *rel_path)
                     httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid content length");
                     return ESP_FAIL;
                 }
-                int received = httpd_req_recv(req, buf, remaining);
-                if (received <= 0)
+                if (!recv_exact(req, buf, remaining))
                 {
                     httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to read request");
                     return ESP_FAIL;
                 }
-                buf[received] = '\0';
+                buf[remaining] = '\0';
 
                 char name[128];
                 if (!GetFormField(buf, "name", name, sizeof(name)) || name[0] == '\0')
@@ -1232,11 +1464,15 @@ static bool IsProtectedFolder(const char *rel_path)
                     }
                 }
 
-                char resp[1024];
+                char resp[1536];
+                char esc_folder[128];
+                char esc_path[CONFIG_FATFS_MAX_LFN * 2 + 64];
+                json_escape_string(target_folder, esc_folder, sizeof(esc_folder));
+                json_escape_string(card_path, esc_path, sizeof(esc_path));
                 snprintf(resp, sizeof(resp),
                     "{\"status\":\"ok\",\"folder\":\"%s\",\"channel\":%u,\"path\":\"%s\","
                     "\"created\":{\"folder\":\"%s\",\"channel\":%u,\"path\":\"%s\"}}",
-                    target_folder, target_ch, card_path, target_folder, target_ch, card_path);
+                    esc_folder, target_ch, esc_path, esc_folder, target_ch, esc_path);
 
                 httpd_resp_set_status(req, "200 OK");
                 httpd_resp_set_type(req, "application/json");
@@ -1253,13 +1489,12 @@ static bool IsProtectedFolder(const char *rel_path)
                     httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid content length");
                     return ESP_FAIL;
                 }
-                int received = httpd_req_recv(req, buf, remaining);
-                if (received <= 0)
+                if (!recv_exact(req, buf, remaining))
                 {
                     httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to read request");
                     return ESP_FAIL;
                 }
-                buf[received] = '\0';
+                buf[remaining] = '\0';
 
                 char folder[64], target[64], channel_str[16];
                 if (!GetFormField(buf, "folder", folder, sizeof(folder)) ||
@@ -1287,8 +1522,10 @@ static bool IsProtectedFolder(const char *rel_path)
                     return ESP_FAIL;
                 }
 
-                char resp[512];
-                snprintf(resp, sizeof(resp), "{\"status\":\"ok\",\"path\":\"%s\",\"channel\":%u}", out_path, new_channel);
+                char resp[1024];
+                char esc_path[CONFIG_FATFS_MAX_LFN * 2 + 64];
+                json_escape_string(out_path, esc_path, sizeof(esc_path));
+                snprintf(resp, sizeof(resp), "{\"status\":\"ok\",\"path\":\"%s\",\"channel\":%u}", esc_path, new_channel);
                 httpd_resp_set_type(req, "application/json");
                 return httpd_resp_send(req, resp, strlen(resp));
             }
@@ -1303,13 +1540,12 @@ static bool IsProtectedFolder(const char *rel_path)
                     httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid content length");
                     return ESP_FAIL;
                 }
-                int received = httpd_req_recv(req, buf, remaining);
-                if (received <= 0)
+                if (!recv_exact(req, buf, remaining))
                 {
                     httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to read request");
                     return ESP_FAIL;
                 }
-                buf[received] = '\0';
+                buf[remaining] = '\0';
 
                 char folder[64], channel_str[16], name[128];
                 if (!GetFormField(buf, "folder", folder, sizeof(folder)) ||
@@ -1359,6 +1595,12 @@ static bool IsProtectedFolder(const char *rel_path)
                     return ESP_FAIL;
                 }
 
+                if (!storage::IsValidFolderName(folder))
+                {
+                    httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid folder parameter");
+                    return ESP_FAIL;
+                }
+
                 unsigned max_channels = storage::ReadFolderMaxChannels(folder, folder);
                 unsigned active_channel = 0;
 
@@ -1373,8 +1615,10 @@ static bool IsProtectedFolder(const char *rel_path)
 
                 httpd_resp_set_type(req, "application/json");
                 char chunk[1024];
+                char esc_folder[128];
+                json_escape_string(folder, esc_folder, sizeof(esc_folder));
                 snprintf(chunk, sizeof(chunk), "{\"folder\":\"%s\",\"max\":%u,\"active\":%u,\"channels\":[",
-                         folder, max_channels, active_channel);
+                         esc_folder, max_channels, active_channel);
                 httpd_resp_send_chunk(req, chunk, strlen(chunk));
 
                 struct stat st;
@@ -1412,13 +1656,12 @@ static bool IsProtectedFolder(const char *rel_path)
                     httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid content length");
                     return ESP_FAIL;
                 }
-                int received = httpd_req_recv(req, buf, remaining);
-                if (received <= 0)
+                if (!recv_exact(req, buf, remaining))
                 {
                     httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to read request");
                     return ESP_FAIL;
                 }
-                buf[received] = '\0';
+                buf[remaining] = '\0';
 
                 char folder[64], channel_str[16];
                 if (!GetFormField(buf, "folder", folder, sizeof(folder)) ||
@@ -1442,9 +1685,13 @@ static bool IsProtectedFolder(const char *rel_path)
                     return ESP_FAIL;
                 }
 
-                char resp[512];
+                char resp[1024];
+                char esc_folder[128];
+                char esc_path[CONFIG_FATFS_MAX_LFN * 2 + 64];
+                json_escape_string(folder, esc_folder, sizeof(esc_folder));
+                json_escape_string(storage::loaded_file_path, esc_path, sizeof(esc_path));
                 snprintf(resp, sizeof(resp), "{\"status\":\"ok\",\"folder\":\"%s\",\"channel\":%u,\"path\":\"%s\"}",
-                         folder, channel, storage::loaded_file_path);
+                         esc_folder, channel, esc_path);
                 httpd_resp_set_type(req, "application/json");
                 return httpd_resp_send(req, resp, strlen(resp));
             }
@@ -1459,13 +1706,12 @@ static bool IsProtectedFolder(const char *rel_path)
                     httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid content length");
                     return ESP_FAIL;
                 }
-                int received = httpd_req_recv(req, buf, remaining);
-                if (received <= 0)
+                if (!recv_exact(req, buf, remaining))
                 {
                     httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Recv failed");
                     return ESP_FAIL;
                 }
-                buf[received] = '\0';
+                buf[remaining] = '\0';
 
                 char game_id[64] = "";
                 char channel_str[16] = "1";
@@ -1485,9 +1731,13 @@ static bool IsProtectedFolder(const char *rel_path)
                     return ESP_FAIL;
                 }
 
-                char resp[512];
+                char resp[1024];
+                char esc_folder[128];
+                char esc_path[CONFIG_FATFS_MAX_LFN * 2 + 64];
+                json_escape_string(out_folder, esc_folder, sizeof(esc_folder));
+                json_escape_string(out_path, esc_path, sizeof(esc_path));
                 snprintf(resp, sizeof(resp), "{\"status\":\"ok\",\"folder\":\"%s\",\"channel\":%u,\"path\":\"%s\",\"exists\":%s}",
-                         out_folder, channel, out_path, out_exists ? "true" : "false");
+                         esc_folder, channel, esc_path, out_exists ? "true" : "false");
                 httpd_resp_set_type(req, "application/json");
                 return httpd_resp_send(req, resp, strlen(resp));
             }
@@ -1536,7 +1786,9 @@ static bool IsProtectedFolder(const char *rel_path)
 
                 httpd_resp_set_type(req, "application/json");
                 char chunk[1024];
-                snprintf(chunk, sizeof(chunk), "{\"path\":\"%s\",\"entries\":[", rel_path);
+                char esc_rel_path[CONFIG_FATFS_MAX_LFN * 2 + 1];
+                json_escape_string(rel_path, esc_rel_path, sizeof(esc_rel_path));
+                snprintf(chunk, sizeof(chunk), "{\"path\":\"%s\",\"entries\":[", esc_rel_path);
                 httpd_resp_send_chunk(req, chunk, strlen(chunk));
 
                 struct dirent *de;
@@ -1544,6 +1796,14 @@ static bool IsProtectedFolder(const char *rel_path)
                 while ((de = readdir(d)) != NULL)
                 {
                     if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
+                    {
+                        continue;
+                    }
+
+                    // The imported legacy config holds a clear-text password:
+                    // never list it (or config.txt itself) through this API.
+                    if (strcasecmp(de->d_name, "config.txt") == 0 ||
+                        strcasecmp(de->d_name, "config.txt.imported") == 0)
                     {
                         continue;
                     }
@@ -1584,14 +1844,6 @@ static bool IsProtectedFolder(const char *rel_path)
                 }
                 fs_transfer_busy = true;
 
-                if (req->content_len <= 0 || req->content_len > MAX_FILE_SIZE)
-                {
-                    fs_transfer_busy = false;
-                    httpd_resp_set_status(req, "413 Payload Too Large");
-                    httpd_resp_set_type(req, "application/json");
-                    return httpd_resp_sendstr(req, "{\"status\":\"error\",\"message\":\"Arquivo maior que 8MB\"}");
-                }
-
                 char query[128] = {0};
                 char rel_path[storage::kCardPathMax] = {0};
                 char overwrite_str[16] = {0};
@@ -1610,7 +1862,15 @@ static bool IsProtectedFolder(const char *rel_path)
                     }
                 }
 
-                if (!IsFsPathAllowed(rel_path))
+                bool is_titles_upload = IsTitlesDbUploadPath(rel_path);
+                if (is_titles_upload)
+                {
+                    // Canonical root path (/sdcard/titles.db) regardless of
+                    // the case used by the client.
+                    strlcpy(rel_path, "titles.db", sizeof(rel_path));
+                }
+
+                if (!is_titles_upload && !IsFsPathAllowed(rel_path))
                 {
                     fs_transfer_busy = false;
                     httpd_resp_set_status(req, "403 Forbidden");
@@ -1619,13 +1879,38 @@ static bool IsProtectedFolder(const char *rel_path)
                     return ESP_FAIL;
                 }
 
+                if (is_titles_upload)
+                {
+                    // Invalid size/missing body -> 400, never touch the live DB.
+                    if (req->content_len < kTitlesDbMinBytes || req->content_len > kTitlesDbMaxBytes)
+                    {
+                        fs_transfer_busy = false;
+                        httpd_resp_set_status(req, "400 Bad Request");
+                        httpd_resp_set_type(req, "application/json");
+                        return httpd_resp_sendstr(req, "{\"status\":\"error\",\"message\":\"Tamanho invalido do titles.db (use entre 1 KB e 2 MB)\"}");
+                    }
+                }
+                else if (req->content_len <= 0 || req->content_len > MAX_FILE_SIZE)
+                {
+                    fs_transfer_busy = false;
+                    httpd_resp_set_status(req, "413 Payload Too Large");
+                    httpd_resp_set_type(req, "application/json");
+                    return httpd_resp_sendstr(req, "{\"status\":\"error\",\"message\":\"Arquivo maior que 8MB\"}");
+                }
+
                 char final_path[storage::kCardPathMax + 32];
                 snprintf(final_path, sizeof(final_path), "%s/%s", storage::base_path, rel_path);
 
                 bool overwrite = (strcmp(overwrite_str, "1") == 0);
                 struct stat st;
                 char part_path[storage::kCardPathMax + 40];
-                snprintf(part_path, sizeof(part_path), "%s.part", final_path);
+                snprintf(part_path, sizeof(part_path), "%s.%s", final_path, is_titles_upload ? "tmp" : "part");
+                if (is_titles_upload)
+                {
+                    // Start from a clean staging file: the live titles.db is
+                    // never opened for writing until validation passes.
+                    unlink(part_path);
+                }
 
                 char parent_dir[storage::kCardPathMax];
                 strlcpy(parent_dir, rel_path, sizeof(parent_dir));
@@ -1705,17 +1990,40 @@ static bool IsProtectedFolder(const char *rel_path)
 
                 free(chunk);
 
-                if (err || fflush(f) != 0)
+                if (err || fflush(f) != 0 || fsync(fileno(f)) != 0)
                 {
                     fclose(f);
                     unlink(part_path);
                     fs_transfer_busy = false;
+                    if (is_titles_upload)
+                    {
+                        httpd_resp_set_status(req, "400 Bad Request");
+                        httpd_resp_set_type(req, "application/json");
+                        return httpd_resp_sendstr(req, "{\"status\":\"error\",\"message\":\"Falha ao gravar titles.db.tmp; titles.db atual preservado\"}");
+                    }
                     httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Write error");
                     return ESP_FAIL;
                 }
 
-                fsync(fileno(f));
                 fclose(f);
+
+                if (is_titles_upload)
+                {
+                    char val_err[160] = {0};
+                    if (!ValidateTitlesDbFile(part_path, (uint32_t)req->content_len, val_err, sizeof(val_err)))
+                    {
+                        unlink(part_path);
+                        fs_transfer_busy = false;
+                        ESP_LOGW(kLogPrefix, "titles.db upload rejected: %s", val_err);
+                        char esc_err[320];
+                        char resp[512];
+                        json_escape_string(val_err, esc_err, sizeof(esc_err));
+                        snprintf(resp, sizeof(resp), "{\"status\":\"error\",\"message\":\"%s\"}", esc_err);
+                        httpd_resp_set_status(req, "400 Bad Request");
+                        httpd_resp_set_type(req, "application/json");
+                        return httpd_resp_sendstr(req, resp);
+                    }
+                }
 
                 // Commit sob lock: o cartao pode ter sido montado durante o envio.
                 {
@@ -1762,6 +2070,15 @@ static bool IsProtectedFolder(const char *rel_path)
                     {
                         unlink(bak_path);
                     }
+
+                    if (is_titles_upload)
+                    {
+                        // New content is live: bump the generation so the
+                        // very next /api/status reports a new titles_version
+                        // even if FAT kept the same size/mtime.
+                        g_titles_upload_gen++;
+                        ESP_LOGI(kLogPrefix, "titles.db replaced via /api/fs/put (%d bytes, validated)", req->content_len);
+                    }
                 }
 
                 storage::ProbeLegacyLayout();
@@ -1786,10 +2103,9 @@ static bool IsProtectedFolder(const char *rel_path)
                 if (raw_rel[0] == '\0' && req->content_len > 0 && req->content_len < 512)
                 {
                     char buf[512];
-                    int ret = httpd_req_recv(req, buf, req->content_len);
-                    if (ret > 0)
+                    if (recv_exact(req, buf, req->content_len))
                     {
-                        buf[ret] = '\0';
+                        buf[req->content_len] = '\0';
                         GetFormField(buf, "path", raw_rel, sizeof(raw_rel));
                     }
                 }
@@ -2015,13 +2331,12 @@ static bool IsProtectedFolder(const char *rel_path)
                     httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid content length");
                     return ESP_FAIL;
                 }
-                int received = httpd_req_recv(req, buf, remaining);
-                if (received <= 0)
+                if (!recv_exact(req, buf, remaining))
                 {
                     httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Recv failed");
                     return ESP_FAIL;
                 }
-                buf[received] = '\0';
+                buf[remaining] = '\0';
 
                 char old_path_raw[FILE_PATH_MAX] = {0};
                 char new_name[128] = {0};
@@ -2127,6 +2442,14 @@ static bool IsProtectedFolder(const char *rel_path)
                 {
                     storage::StorageLock lock;
                     storage::FlushPending();
+                    // Re-check under the lock (same pattern as delete/put):
+                    // the card may have been mounted after the early check.
+                    if (strcasecmp(storage::loaded_file_path, full_old) == 0)
+                    {
+                        httpd_resp_set_status(req, "409 Conflict");
+                        httpd_resp_set_type(req, "application/json");
+                        return httpd_resp_sendstr(req, "{\"status\":\"error\",\"message\":\"Desmonte o Memory Card antes de renomea-lo\"}");
+                    }
                     if (rename(full_old, full_new) != 0)
                     {
                         httpd_resp_set_status(req, "500 Internal Server Error");
@@ -2149,13 +2472,12 @@ static bool IsProtectedFolder(const char *rel_path)
                     httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid content length");
                     return ESP_FAIL;
                 }
-                int received = httpd_req_recv(req, buf, remaining);
-                if (received <= 0)
+                if (!recv_exact(req, buf, remaining))
                 {
                     httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Recv failed");
                     return ESP_FAIL;
                 }
-                buf[received] = '\0';
+                buf[remaining] = '\0';
 
                 char path_raw[FILE_PATH_MAX] = {0};
                 if (!GetFormField(buf, "path", path_raw, sizeof(path_raw)) || path_raw[0] == '\0')
@@ -2289,7 +2611,10 @@ static bool IsProtectedFolder(const char *rel_path)
                         }
                     }
                     free(copy_buf);
-                    fflush(fdst);
+                    if (fflush(fdst) != 0 || fsync(fileno(fdst)) != 0)
+                    {
+                        copy_ok = false;
+                    }
                     fclose(fdst);
                     fclose(fsrc);
 
@@ -2302,9 +2627,11 @@ static bool IsProtectedFolder(const char *rel_path)
                 }
 
                 char resp[1024];
+                char esc_path[CONFIG_FATFS_MAX_LFN * 2 + 64];
+                json_escape_string(target_full, esc_path, sizeof(esc_path));
                 snprintf(resp, sizeof(resp),
                     "{\"status\":\"ok\",\"channel\":%u,\"path\":\"%s\",\"message\":\"Memory Card duplicado com sucesso!\"}",
-                    target_ch, target_full);
+                    target_ch, esc_path);
                 httpd_resp_set_type(req, "application/json");
                 return httpd_resp_send(req, resp, strlen(resp));
             }
@@ -2382,7 +2709,20 @@ static bool IsProtectedFolder(const char *rel_path)
                                 if (IS_FILE_EXT(card->d_name, ".mcd") || IS_FILE_EXT(card->d_name, ".mc") ||
                                     IS_FILE_EXT(card->d_name, ".mcr"))
                                 {
-                                    cached_ps1_count++;
+                                    // PS1 count is the emulatable 128 KiB
+                                    // images; anything larger is only stored
+                                    // on the SD and counted separately.
+                                    char card_full[storage::kCardPathMax + 300];
+                                    struct stat card_st;
+                                    snprintf(card_full, sizeof(card_full), "%s/%s", folder_path, card->d_name);
+                                    if (stat(card_full, &card_st) == 0 && card_st.st_size > (off_t)storage::kCardSizeBytes)
+                                    {
+                                        cached_ps2_count++;
+                                    }
+                                    else
+                                    {
+                                        cached_ps1_count++;
+                                    }
                                 }
                             }
                             closedir(fd);
@@ -2426,12 +2766,22 @@ static bool IsProtectedFolder(const char *rel_path)
                 json_escape_string(storage::loaded_file_path, esc_loaded, sizeof(esc_loaded));
 
                 uint32_t titles_version = 0;
-                struct stat t_stat;
-                char titles_path[CONFIG_FATFS_MAX_LFN + 16];
-                snprintf(titles_path, sizeof(titles_path), "%s/titles.db", storage::base_path);
-                if (storage::ready && stat(titles_path, &t_stat) == 0)
                 {
-                    titles_version = (uint32_t)((uint32_t)t_stat.st_size ^ (uint32_t)t_stat.st_mtime);
+                    struct stat t_stat;
+                    char titles_path[CONFIG_FATFS_MAX_LFN + 16];
+                    snprintf(titles_path, sizeof(titles_path), "%s/titles.db", storage::base_path);
+                    if (storage::ready && stat(titles_path, &t_stat) == 0)
+                    {
+                        // Instant O(1) version: only stat() (size + mtime)
+                        // plus the upload generation counter. No full-file
+                        // scan and no heap allocation on the status path, so
+                        // the first /api/status after boot is not blocked.
+                        titles_version = ((uint32_t)t_stat.st_size ^ (uint32_t)t_stat.st_mtime) ^ (g_titles_upload_gen * 2654435761u);
+                        if (titles_version == 0)
+                        {
+                            titles_version = 1u;
+                        }
+                    }
                 }
 
                 // Versao vem do app descriptor (CMakeLists). O fallback so vale
@@ -2439,7 +2789,7 @@ static bool IsProtectedFolder(const char *rel_path)
                 const esp_app_desc_t *app_desc = esp_ota_get_app_description();
                 const char *fw_version = (app_desc != NULL && app_desc->version[0] != '\0')
                                              ? app_desc->version
-                                             : "1.5.3";
+                                             : "1.6.0";
 
                 char *json_resp = (char *)malloc(2048);
                 if (!json_resp)
@@ -2487,27 +2837,36 @@ static bool IsProtectedFolder(const char *rel_path)
                 const esp_partition_t *ota_part = esp_ota_get_next_update_partition(NULL);
                 unsigned int ota_max = (ota_part != NULL) ? (unsigned int)ota_part->size : 0;
 
+                char esc_active_folder[128];
+                char esc_chip[128];
+                char esc_fw_version[96];
+                json_escape_string(active_folder, esc_active_folder, sizeof(esc_active_folder));
+                json_escape_string(chip_desc, esc_chip, sizeof(esc_chip));
+                json_escape_string(fw_version, esc_fw_version, sizeof(esc_fw_version));
+
                 int sn_res = snprintf(json_resp, 2048,
                     "{\"sd_total\":%llu,\"sd_free\":%llu,\"sd_mounted\":%s,\"heap_free\":%u,\"heap_min\":%u,\"ram_total\":%u,"
                     "\"wifi_mode\":%d,\"ssid\":\"%s\",\"rssi\":%d,\"ip\":\"%s\","
                     "\"loaded_file\":\"%s\",\"folder\":\"%s\",\"channel\":%u,\"uptime\":%lld,\"mc_count\":%d,\"ps1_count\":%d,\"ps2_count\":%d,"
-                    "\"chip\":\"%s\",\"cores\":%d,\"cpu_freq\":%u,\"flash_size\":%u,\"sio_emulation\":%s,\"titles_version\":%u,\"version\":\"%s\","
-                    "\"ota_max\":%u,\"config_source\":\"%s\","
+                    "\"chip\":\"%s\",\"cores\":%d,\"cpu_freq\":%u,\"flash_size\":%u,\"sio_emulation\":%s,\"sio_online\":%s,\"titles_version\":%u,\"version\":\"%s\","
+                    "\"ota_max\":%u,\"config_source\":\"%s\",\"config_password_set\":%s,"
                     "\"legacy\":{\"detected\":%s,\"items\":%s}}",
                     (unsigned long long)total_bytes, (unsigned long long)free_bytes,
                     storage::ready ? "true" : "false",
                     (unsigned int)esp_get_free_heap_size(), (unsigned int)esp_get_minimum_free_heap_size(),
                     (unsigned int)ram_total,
                     (int)system::settings.wifi_mode, esc_ssid, (int)rssi, ip_str,
-                    esc_loaded, active_folder, active_channel,
+                    esc_loaded, esc_active_folder, active_channel,
                     (long long)(esp_timer_get_time() / 1000000ULL),
                     (ps1_count + ps2_count), ps1_count, ps2_count,
-                    chip_desc, (int)chip_info.cores, (unsigned int)freq_cfg.freq_mhz, (unsigned int)(flash_size / (1024 * 1024)),
+                    esc_chip, (int)chip_info.cores, (unsigned int)freq_cfg.freq_mhz, (unsigned int)(flash_size / (1024 * 1024)),
                     sio::memory_card_enabled ? "true" : "false",
+                    sio::core1_online ? "true" : "false",
                     (unsigned int)titles_version,
-                    fw_version,
+                    esc_fw_version,
                     ota_max,
                     storage::config::SourceName(),
+                    system::settings.password[0] != '\0' ? "true" : "false",
                     probe.Any() ? "true" : "false", legacy_items);
 
                 if (sn_res < 0 || sn_res >= 2048)
@@ -2515,7 +2874,7 @@ static bool IsProtectedFolder(const char *rel_path)
                     snprintf(json_resp, 2048,
                         "{\"sd_mounted\":%s,\"version\":\"%s\",\"legacy\":{\"detected\":%s,\"items\":%s},\"truncated\":true}",
                         storage::ready ? "true" : "false",
-                        fw_version,
+                        esc_fw_version,
                         probe.Any() ? "true" : "false", legacy_items);
                 }
 
@@ -2536,17 +2895,17 @@ static bool IsProtectedFolder(const char *rel_path)
                     return ESP_FAIL;
                 }
 
-                int received = httpd_req_recv(req, buf, remaining);
-                if (received <= 0)
+                if (!recv_exact(req, buf, remaining))
                 {
                     httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to read request");
                     return ESP_FAIL;
                 }
-                buf[received] = '\0';
+                buf[remaining] = '\0';
 
                 char mode_val[16] = "client";
                 char ssid_val[128] = "";
                 char pass_val[128] = "";
+                bool keep_password = false;
 
                 char *p = strtok(buf, "&");
                 while (p != NULL)
@@ -2571,8 +2930,22 @@ static bool IsProtectedFolder(const char *rel_path)
                         {
                             strlcpy(pass_val, decoded_val, sizeof(pass_val));
                         }
+                        else if (strcmp(key, "keep_password") == 0)
+                        {
+                            keep_password = (strcmp(decoded_val, "1") == 0 || strcasecmp(decoded_val, "true") == 0);
+                        }
                     }
                     p = strtok(NULL, "&");
+                }
+
+                // keep_password=1: the password field is intentionally left
+                // blank by the UI; reuse the password already in RAM/NVS
+                // instead of saving an empty one. The password itself is
+                // never sent to the browser (/api/status only reports
+                // config_password_set as a boolean).
+                if (keep_password && pass_val[0] == '\0')
+                {
+                    strlcpy(pass_val, (const char *)system::settings.password, sizeof(pass_val));
                 }
 
                 // Validate before touching config.txt: a bad file would only be rejected at the next boot
@@ -2645,6 +3018,7 @@ static bool IsProtectedFolder(const char *rel_path)
 
                 size_t len = logging_get_logs(log_buf, 8192);
                 httpd_resp_set_type(req, "text/plain; charset=utf-8");
+                set_security_headers(req);
                 httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
                 httpd_resp_send(req, log_buf, len);
                 free(log_buf);
@@ -2705,6 +3079,7 @@ static bool IsProtectedFolder(const char *rel_path)
                 }
 
                 int remaining = req->content_len;
+                int ota_timeout_streak = 0;
                 while (remaining > 0)
                 {
                     int to_recv = (remaining < 4096) ? remaining : 4096;
@@ -2713,6 +3088,16 @@ static bool IsProtectedFolder(const char *rel_path)
                     {
                         if (received == HTTPD_SOCK_ERR_TIMEOUT)
                         {
+                            // Bounded: a stalled client must not hold the
+                            // OTA (and the httpd task) forever.
+                            if (++ota_timeout_streak >= 30)
+                            {
+                                ESP_LOGE(kLogPrefix, "OTA: too many consecutive receive timeouts, aborting");
+                                free(ota_buf);
+                                esp_ota_abort(ota_handle);
+                                httpd_resp_send_err(req, HTTPD_408_REQ_TIMEOUT, "OTA receive timed out");
+                                return ESP_FAIL;
+                            }
                             continue;
                         }
                         ESP_LOGE(kLogPrefix, "OTA: Receive error: %d", received);
@@ -2721,6 +3106,7 @@ static bool IsProtectedFolder(const char *rel_path)
                         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "OTA receive interrupted");
                         return ESP_FAIL;
                     }
+                    ota_timeout_streak = 0;
 
                     err = esp_ota_write(ota_handle, (const void *)ota_buf, received);
                     if (err != ESP_OK)
@@ -2754,6 +3140,16 @@ static bool IsProtectedFolder(const char *rel_path)
                 }
                 ESP_LOGI(kLogPrefix, "OTA: New firmware verified -> Project: '%s', Version: '%s'",
                          new_app_info.project_name, new_app_info.version);
+
+                // Only this project's images may become bootable: refuse any
+                // other ESP32 image before touching the boot partition.
+                if (strcmp(new_app_info.project_name, "openmc") != 0)
+                {
+                    ESP_LOGE(kLogPrefix, "OTA: refusing foreign firmware image (project '%s')", new_app_info.project_name);
+                    httpd_resp_set_type(req, "application/json");
+                    httpd_resp_set_status(req, "400 Bad Request");
+                    return httpd_resp_sendstr(req, "{\"status\":\"error\",\"message\":\"Imagem nao e do projeto openmc\"}");
+                }
 
                 err = esp_ota_set_boot_partition(update_partition);
                 if (err != ESP_OK)
@@ -2960,14 +3356,8 @@ static bool IsProtectedFolder(const char *rel_path)
                     .user_ctx = server_data
                 };
                 httpd_register_uri_handler(server, &file_mount_post);
-
-                httpd_uri_t file_mount_get = {
-                    .uri = "/mount/*",
-                    .method = HTTP_GET,
-                    .handler = mount_post_handler,
-                    .user_ctx = server_data
-                };
-                httpd_register_uri_handler(server, &file_mount_get);
+                // No GET /mount/* on purpose: mounting is state-changing and
+                // must never be triggerable by a plain link/image load (CSRF).
 
                 // Generic URI handler for getting files (match all remaining /* URIs)
                 httpd_uri_t file_download = {

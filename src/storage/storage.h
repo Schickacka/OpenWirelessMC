@@ -73,6 +73,10 @@ namespace openmc
     int WriteFile();
     bool FlushPending();
     bool SwitchToGameID(const char *game_id_str);
+    // Tries the remembered GameID once (remount path and host tests; the
+    // periodic bounded retry lives in Task_Write). False when none pending.
+    bool ApplyPendingGameID();
+    bool TickPendingGameIDRetry(uint32_t now_ms);
     bool CreateBlankFormattedCard(const char *filepath);
     bool UnloadCard();
     bool SafelyUnmountSD();

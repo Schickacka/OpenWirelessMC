@@ -7,7 +7,7 @@ namespace openmc
     {
         namespace access_point
         {
-            void Init(void);
+            bool Init(void);
             void Task_Start(void *params);
         } // access_point
 

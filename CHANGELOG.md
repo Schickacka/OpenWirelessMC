@@ -6,6 +6,23 @@ O formato segue as diretrizes do [Keep a Changelog](https://keepachangelog.com/p
 
 ---
 
+## [1.6.0] - 2026-12-15
+
+### Adicionado
+- **Upload atômico de `titles.db` pela Web UI:** `POST /api/fs/put?path=titles.db&overwrite=1` aceita o banco na raiz do SD, grava primeiro em `/sdcard/titles.db.tmp`, valida (1 KiB–2 MiB, nenhum byte nulo, ao menos uma linha `CHAVE=VALOR`) e só então substitui o arquivo atual com backup + `rename`, removendo o staging. Upload inválido responde **400** e mantém o banco em uso intacto. `config.txt` e `config.txt.imported` continuam bloqueados e um `titles.db` fora da raiz segue recusado com 403.
+- **Card “Atualizações” na aba Sistema:** firmware (Web OTA) e banco de títulos passam a dividir o mesmo card, com divisória e textos curtos; todos os IDs e a lógica JS (upload OTA, upload de `titles.db`, validação, `keep_password`, renderização por `textContent`/`createElement`) permanecem os mesmos.
+- **`titles.db` com 24.411 entradas:** cobertura completa dos seriais da base Redump de PlayStation 1 e das chaves de projeto; `tools/audit_titles_db.py` passa a aceitar a chave `BOOT` e a exigir `SLES-02080`, `PICO-00001` e `BOOT` na verificação de integridade.
+
+### Alterado
+- **`titles_version` em tempo constante (O(1)):** `/api/status` deixa de calcular CRC32 lendo o `titles.db` inteiro e passa a usar apenas `stat` (tamanho e data de modificação) combinado a um contador de geração incrementado no upload bem-sucedido. Some a tabela CRC de 256 entradas e o buffer de 1 KiB, devolvendo ~1 KB de DRAM e eliminando o bloqueio do primeiro acesso ao HTML/API após o boot.
+- **Nomes de exibição apenas no banco:** `web_assets/footer.html` não possui mais nenhum nome fixo; o cartão de boot resolve pela chave `BOOT` e a identificação do adaptador pela chave `PICO-00001`, ambas vindas do `titles.db`.
+- **Pacote de release por linha de versão:** `tools/package_release.py` ganhou `--release-version` (padrão `1.5`), gerando `releases/v<versão>_package/`, `releases/firmware_v<versão>.bin`, `releases/SHA256SUMS-v<versão>.txt` e `releases/OpenWirelessMC_v<versão>_Complete_Package.zip` sem tocar nos arquivos de linhas já publicadas.
+
+### Corrigido
+- **Primeiro acesso após o boot:** `/api/status` não bloqueia mais o servidor web lendo o banco de títulos inteiro; upload inválido preserva o banco e a versão reportada, e upload válido muda `titles_version` imediatamente (inclusive em substituição de mesmo tamanho), coberto por testes de host.
+
+---
+
 ## [1.5.3] - 2026-11-10
 
 ### Corrigido

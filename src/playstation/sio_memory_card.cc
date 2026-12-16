@@ -59,6 +59,12 @@ namespace openmc
       uint8_t DRAM_ATTR game_id[256];
       uint8_t DRAM_ATTR game_id_length = 0;
       volatile bool DRAM_ATTR game_id_updated = false;
+      volatile uint32_t DRAM_ATTR game_id_generation = 0;
+      volatile uint32_t DRAM_ATTR commit_generation = 0;
+      // Set by TickGameIDCommand when the current transaction has already
+      // published (complete per declared length, or NUL-terminated), so
+      // GoIdle() does not publish a second, partial copy on SEL rise.
+      static bool DRAM_ATTR game_id_tx_published = false;
 
       McTraceEntry DRAM_ATTR trace_ring[32] = {};
       volatile uint32_t DRAM_ATTR trace_write_idx = 0;
@@ -74,18 +80,24 @@ namespace openmc
 
       void IRAM_ATTR Commit()
       {
+        // Defensive bound: never index memory_card_ram past the last sector.
+        if (sector >= 1024)
+        {
+          uncommited_soft_write = false;
+          return;
+        }
         bool sector_changed = false;
-        uint32_t sector_offset = (sector * 128);
+        uint32_t offset_bytes = (sector * 128);
 
         if (uncommited_soft_write)
         {
           // Write buffer to memory page
           for (int i = 0; i < 128; i++)
           {
-            if (memory_card_ram[sector_offset + i] != data_buffer[i])
+            if (memory_card_ram[offset_bytes + i] != data_buffer[i])
             {
               sector_changed = true;
-              memory_card_ram[sector_offset + i] = data_buffer[i];
+              memory_card_ram[offset_bytes + i] = data_buffer[i];
             }
           }
 
@@ -95,8 +107,12 @@ namespace openmc
 
           if (sector_changed)
           {
-            // Order matters: data first, then the version, then the dirty flag.
+            // Order matters: data first, then the version, then the
+            // generation, then the dirty flag. FlushPending snapshots the
+            // generation around WriteFile() to spot writes landing mid-flush.
             sector_version[sector]++;
+            __sync_synchronize();
+            commit_generation++;
             __sync_synchronize();
             committed_to_storage = false;
 #if MC_STRICT_DIRECTORY_FLAG
@@ -127,19 +143,44 @@ namespace openmc
         if (current_command == Commands::kGameID && command_ticks >= 3 && game_id_length > 0)
         {
           uint32_t chars_received = command_ticks - 3;
-          if (chars_received > game_id_length)
+          uint32_t declared = game_id_length;
+          if (chars_received > (sizeof(game_id) - 1)) chars_received = sizeof(game_id) - 1;
+          // TickGameIDCommand already publishes on completion (declared
+          // length reached) or on an explicit NUL. What remains here is the
+          // SEL-rise abort path, with two cases:
+          //  - complete without the final NUL: the loader declared
+          //    strlen+1 (spec) but raised SEL right after the last
+          //    character. chars == declared-1 with a printable buffer is a
+          //    whole ID; publish it instead of discarding a valid ID.
+          //  - anything else (chars below that, e.g. SEL rose after a few
+          //    characters of a longer ID): a partial transmission. Discard
+          //    it; never publish a truncated ID as if it were complete.
+          bool complete_without_nul = (chars_received >= 4 && chars_received + 1 == declared);
+          if (complete_without_nul && !game_id_tx_published && !game_id_updated)
           {
-            chars_received = game_id_length;
-          }
-          if (chars_received > 0 && !game_id_updated)
-          {
-            if (chars_received >= (sizeof(game_id) - 1)) chars_received = sizeof(game_id) - 2;
-            game_id[chars_received] = '\0';
-            game_id_length = chars_received;
-            __sync_synchronize();
-            game_id_updated = true;
+            bool printable = true;
+            for (uint32_t i = 0; i < chars_received; i++)
+            {
+              uint8_t c = game_id[i];
+              if (c < 0x20 || c > 0x7E)
+              {
+                printable = false;
+                break;
+              }
+            }
+            if (printable)
+            {
+              game_id[chars_received] = '\0';
+              game_id_length = (uint8_t)chars_received;
+              __sync_synchronize();
+              game_id_generation++;
+              __sync_synchronize();
+              game_id_updated = true;
+              game_id_tx_published = true;
+            }
           }
         }
+        game_id_tx_published = false;
         if (trace_active)
         {
           static uint32_t DRAM_ATTR read2_skip = 0;
@@ -314,7 +355,12 @@ namespace openmc
           if (sector_offset >= 128)
           {
             sector_offset = 0;
-            sector++;
+            // Saturate at the end of the card: never wrap 65535 -> 0 and
+            // retransmit sector 0. Past sector 1023 the stream is 0x00.
+            if (sector < 1024)
+            {
+              sector++;
+            }
           }
 
           command_ticks++;
@@ -360,14 +406,21 @@ namespace openmc
           break;
 
         case 6: //00h
-          //Confirm MSB
-          data_out = sector >> 8;
+          // Confirm MSB. An out-of-range sector is confirmed as FFFFh
+          // (Sony behaviour) instead of echoing the raw address.
+          data_out = (sector >= 1024) ? 0xFF : (sector >> 8);
           break;
 
         case 7: //00h
-          //Confirm LSB
-          data_out = (sector & 0xFF);
+          // Confirm LSB; abort the command right after the FFFFh confirm.
+          data_out = (sector >= 1024) ? 0xFF : (sector & 0xFF);
           checksum_out = highByte(sector) ^ lowByte(sector);
+          trace_status = data_out;
+          if (sector >= 1024)
+          {
+            current_command = Commands::kError;
+            skip_ack = true;
+          }
           break;
 
           // Cases 8 through 135 overloaded to default operator below
@@ -379,10 +432,12 @@ namespace openmc
         case 137:
           data_out = Responses::kGoodReadWrite;
           trace_status = data_out;
-          if (sector == 0x0000)
-          {
-            flag = Flags::kDirectoryRead;
-          }
+          // A read never clears the directory FLAG, not even sector 0:
+          // bit3 means "directory changed since last read" and only a
+          // successful write to sector 0 re-arms it (see Commit()). The
+          // old code cleared it here, so a host polling FLAG to decide
+          // whether to re-read the directory was told "nothing changed"
+          // right after reading sector 0.
           break;
 
         default:
@@ -525,6 +580,9 @@ namespace openmc
         // 0 was the reserved byte, so it stored the length as game_id[0] and
         // shifted every character by one. C1 in CORRECOES-v1.4.md.
         case 0: // 0x21 command byte
+          game_id_tx_published = false;
+          data_out = Responses::kReserved;
+          break;
         case 1: // reserved
           data_out = Responses::kReserved;
           break;
@@ -550,13 +608,19 @@ namespace openmc
 
             bool complete = (game_id_length > 0 && (char_idx + 1) >= game_id_length);
             bool terminated = (game_id_length > 0 && data_in == '\0');
-            if (complete || terminated)
+            if ((complete || terminated) && !game_id_tx_published)
             {
               uint32_t term_idx = complete ? game_id_length : char_idx;
               if (term_idx >= sizeof(game_id)) term_idx = sizeof(game_id) - 1;
               game_id[term_idx] = '\0';
+              game_id_length = (uint8_t)term_idx;
+              __sync_synchronize();
+              // Generation goes up only after the buffer and its NUL are in
+              // place, so Core 0 never snapshots a half-written ID.
+              game_id_generation++;
               __sync_synchronize();
               game_id_updated = true;
+              game_id_tx_published = true;
             }
             data_out = data_in; // echo the previous byte, like sd2psXtd
           }

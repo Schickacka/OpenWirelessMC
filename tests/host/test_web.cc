@@ -6,6 +6,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string>
 #include <unistd.h>
 #include <sys/stat.h>
 
@@ -23,6 +24,8 @@ static MockFsData g_default_fs_data;
 struct HttpMockState {
   char last_status[64];
   char last_content_type[64];
+  char hdr_nosniff[64];
+  char hdr_disposition[256];
   char response_body[8192];
   size_t response_body_len;
   int error_code;
@@ -32,6 +35,8 @@ struct HttpMockState {
   void Reset() {
     last_status[0] = '\0';
     last_content_type[0] = '\0';
+    hdr_nosniff[0] = '\0';
+    hdr_disposition[0] = '\0';
     response_body[0] = '\0';
     response_body_len = 0;
     error_code = 0;
@@ -237,7 +242,8 @@ void test_28_api_fs_put_conflict_without_overwrite()
   CHECK(strcmp(g_http_mock.last_status, "201 Created") == 0);
 }
 
-// 29. put em config.txt, titles.db ou .. -> 403
+// 29. put em config.txt, config.txt.imported ou .. -> 403
+// (titles.db na raiz tem fluxo dedicado coberto em test_45..test_47)
 void test_29_api_fs_put_forbidden_files()
 {
   httpd_req_t req;
@@ -246,7 +252,7 @@ void test_29_api_fs_put_forbidden_files()
   api_fs_put_handler(&req);
   CHECK(strcmp(g_http_mock.last_status, "403 Forbidden") == 0);
 
-  SetupMockReq(&req, "/api/fs/put?path=titles.db", HTTP_POST, dummy);
+  SetupMockReq(&req, "/api/fs/put?path=.sd2psx/config.txt.imported", HTTP_POST, dummy);
   api_fs_put_handler(&req);
   CHECK(strcmp(g_http_mock.last_status, "403 Forbidden") == 0);
 
@@ -520,6 +526,248 @@ void test_41_delete_folder_with_subdir_rejected()
   CHECK(stat(dir, &st) == 0);
 }
 
+// 42 (1.5.4-beta1): .imported legacy config is protected like config.txt,
+// and /api/channels validates the folder parameter.
+void test_42_protected_imported_and_channels_validation()
+{
+  CHECK(is_protected_config_file("/sdcard/config.txt") == true);
+  CHECK(is_protected_config_file("/sdcard/.sd2psx/config.txt.imported") == true);
+  CHECK(is_protected_config_file("/sdcard/.sd2psx/Game2Folder.ini") == false);
+  CHECK(IsFsPathAllowed(".sd2psx/config.txt.imported") == false);
+  CHECK(IsFsPathAllowed(".sd2psx/Game2Folder.ini") == true);
+
+  EnsureDirectoryPublic(".sd2psx");
+  char imported[kCardPathMax];
+  snprintf(imported, sizeof(imported), "%s/.sd2psx/config.txt.imported", base_path);
+  FILE *f = fopen(imported, "w");
+  CHECK(f != NULL);
+  fputs("password=segredo123\n", f);
+  fclose(f);
+
+  httpd_req_t req;
+  SetupMockReq(&req, "/.sd2psx/config.txt.imported", HTTP_GET);
+  download_get_handler(&req);
+  CHECK(g_http_mock.error_code == HTTPD_403_FORBIDDEN);
+
+  SetupMockReq(&req, "/api/channels?folder=..", HTTP_GET);
+  CHECK(api_channels_get_handler(&req) == ESP_FAIL);
+  CHECK(g_http_mock.error_code == HTTPD_400_BAD_REQUEST);
+
+  SetupMockReq(&req, "/api/channels?folder=a/b", HTTP_GET);
+  CHECK(api_channels_get_handler(&req) == ESP_FAIL);
+  CHECK(g_http_mock.error_code == HTTPD_400_BAD_REQUEST);
+}
+
+// 43 (1.5.4-beta1): user .html from SD is served as attachment binary with
+// nosniff, never inline HTML in the device origin.
+void test_43_download_html_is_attachment()
+{
+  char html_path[kCardPathMax];
+  snprintf(html_path, sizeof(html_path), "%s/evil.html", base_path);
+  FILE *f = fopen(html_path, "w");
+  CHECK(f != NULL);
+  fputs("<script>alert(1)</script>", f);
+  fclose(f);
+
+  httpd_req_t req;
+  SetupMockReq(&req, "/evil.html", HTTP_GET);
+  CHECK(download_get_handler(&req) == ESP_OK);
+  CHECK(strcmp(g_http_mock.last_content_type, "application/octet-stream") == 0);
+  CHECK(strstr(g_http_mock.hdr_disposition, "attachment") != NULL);
+  CHECK(strcmp(g_http_mock.hdr_nosniff, "nosniff") == 0);
+  CHECK(strstr(g_http_mock.response_body, "<script>") != NULL);
+}
+
+// 44 (1.5.4-beta1): keep_password reuses the stored password; status only
+// reports config_password_set (never the password itself).
+void test_44_keep_password_and_status_flag()
+{
+  using namespace openmc::storage::config;
+  CHECK(SaveConfig("client", "RedeOriginal", "senha12345") == true);
+
+  httpd_req_t req;
+  SetupMockReq(&req, "/api/status", HTTP_GET);
+  CHECK(api_status_handler(&req) == ESP_OK);
+  CHECK(strstr(g_http_mock.response_body, "\"config_password_set\":true") != NULL);
+  CHECK(strstr(g_http_mock.response_body, "senha12345") == NULL);
+
+  const char *body = "mode=client&ssid=RedeNova&password=&keep_password=1";
+  SetupMockReq(&req, "/api/config", HTTP_POST, body);
+  CHECK(api_config_handler(&req) == ESP_OK);
+  CHECK(strcmp((const char *)openmc::system::settings.password, "senha12345") == 0);
+  CHECK(strcmp((const char *)openmc::system::settings.ssid, "RedeNova") == 0);
+
+  const char *body_new_pass = "mode=client&ssid=RedeNova&password=novaSenha99";
+  SetupMockReq(&req, "/api/config", HTTP_POST, body_new_pass);
+  CHECK(api_config_handler(&req) == ESP_OK);
+  CHECK(strcmp((const char *)openmc::system::settings.password, "novaSenha99") == 0);
+}
+
+// ---- 1.5.4-beta4: titles.db upload ----------------------------------------
+static std::string MakeValidTitlesDb(const char *marker)
+{
+  std::string s = "# OpenWirelessMC Global Game Database (PS1 & PS2)\nBOOT=Boot Card\n";
+  char line[128];
+  for (int i = 1; s.size() < 1300; i++)
+  {
+    snprintf(line, sizeof(line), "TEST-%05d=%s entry %d\n", i, marker, i);
+    s += line;
+  }
+  return s;
+}
+
+static uint32_t GetStatusTitlesVersion()
+{
+  httpd_req_t req;
+  SetupMockReq(&req, "/api/status", HTTP_GET);
+  CHECK(api_status_handler(&req) == ESP_OK);
+  const char *p = strstr(g_http_mock.response_body, "\"titles_version\":");
+  CHECK(p != NULL);
+  p += strlen("\"titles_version\":");
+  return (uint32_t)strtoul(p, NULL, 10);
+}
+
+static bool ReadWholeFile(const char *path, std::string &out)
+{
+  FILE *f = fopen(path, "rb");
+  if (!f) return false;
+  out.clear();
+  char buf[1024];
+  size_t n;
+  while ((n = fread(buf, 1, sizeof(buf), f)) > 0)
+  {
+    out.append(buf, n);
+  }
+  fclose(f);
+  return true;
+}
+
+// 45. Valid titles.db upload replaces the file, removes .tmp and refreshes
+// titles_version immediately even for a same-size replacement.
+void test_45_titles_db_upload_valid_and_version_refresh()
+{
+  char db_path[kCardPathMax], tmp_path[kCardPathMax + 8];
+  snprintf(db_path, sizeof(db_path), "%s/titles.db", base_path);
+  snprintf(tmp_path, sizeof(tmp_path), "%s/titles.db.tmp", base_path);
+
+  std::string db_a = MakeValidTitlesDb("Alpha");
+  std::string db_b = MakeValidTitlesDb("Bravo");
+  CHECK(db_a.size() == db_b.size());
+  CHECK(db_a.size() >= 1024);
+
+  httpd_req_t req;
+  SetupMockReq(&req, "/api/fs/put?path=titles.db&overwrite=1", HTTP_POST, db_a.data(), db_a.size());
+  CHECK(api_fs_put_handler(&req) == ESP_OK);
+  CHECK(strcmp(g_http_mock.last_status, "201 Created") == 0);
+  CHECK(strstr(g_http_mock.response_body, "\"status\":\"ok\"") != NULL);
+
+  std::string on_disk;
+  CHECK(ReadWholeFile(db_path, on_disk));
+  CHECK(on_disk == db_a);
+  struct stat st;
+  CHECK(stat(tmp_path, &st) != 0);
+  uint32_t ver_a = GetStatusTitlesVersion();
+  CHECK(ver_a != 0);
+
+  // Same-size replacement right away: FAT mtime may not change, so the
+  // upload generation bump must make titles_version change immediately.
+  SetupMockReq(&req, "/api/fs/put?path=titles.db&overwrite=1", HTTP_POST, db_b.data(), db_b.size());
+  CHECK(api_fs_put_handler(&req) == ESP_OK);
+  CHECK(strcmp(g_http_mock.last_status, "201 Created") == 0);
+  CHECK(ReadWholeFile(db_path, on_disk));
+  CHECK(on_disk == db_b);
+  CHECK(stat(tmp_path, &st) != 0);
+  uint32_t ver_b = GetStatusTitlesVersion();
+  CHECK(ver_b != 0);
+  CHECK(ver_a != ver_b);
+}
+
+// 46. Invalid titles.db uploads (too small, NUL byte, no KEY=VALUE line) are
+// rejected with 400, remove .tmp and leave the existing titles.db intact.
+void test_46_titles_db_upload_invalid_preserves_old()
+{
+  char db_path[kCardPathMax], tmp_path[kCardPathMax + 8];
+  snprintf(db_path, sizeof(db_path), "%s/titles.db", base_path);
+  snprintf(tmp_path, sizeof(tmp_path), "%s/titles.db.tmp", base_path);
+
+  std::string baseline = MakeValidTitlesDb("Base");
+  httpd_req_t req;
+  SetupMockReq(&req, "/api/fs/put?path=titles.db&overwrite=1", HTTP_POST, baseline.data(), baseline.size());
+  CHECK(api_fs_put_handler(&req) == ESP_OK);
+  CHECK(strcmp(g_http_mock.last_status, "201 Created") == 0);
+  std::string on_disk;
+  CHECK(ReadWholeFile(db_path, on_disk));
+  CHECK(on_disk == baseline);
+  struct stat st;
+  uint32_t ver_before = GetStatusTitlesVersion();
+  CHECK(ver_before != 0);
+
+  // Too small (< 1 KiB) -> 400.
+  const char *tiny = "BOOT=Boot Card\n";
+  SetupMockReq(&req, "/api/fs/put?path=titles.db&overwrite=1", HTTP_POST, tiny, strlen(tiny));
+  api_fs_put_handler(&req);
+  CHECK(strcmp(g_http_mock.last_status, "400 Bad Request") == 0);
+  CHECK(ReadWholeFile(db_path, on_disk));
+  CHECK(on_disk == baseline);
+  CHECK(stat(tmp_path, &st) != 0);
+  CHECK(GetStatusTitlesVersion() == ver_before);
+
+  // Binary with a NUL byte (>= 1 KiB) -> 400.
+  std::string binary = MakeValidTitlesDb("NulByte");
+  binary[200] = '\0';
+  SetupMockReq(&req, "/api/fs/put?path=titles.db&overwrite=1", HTTP_POST, binary.data(), binary.size());
+  api_fs_put_handler(&req);
+  CHECK(strcmp(g_http_mock.last_status, "400 Bad Request") == 0);
+  CHECK(ReadWholeFile(db_path, on_disk));
+  CHECK(on_disk == baseline);
+  CHECK(stat(tmp_path, &st) != 0);
+  CHECK(GetStatusTitlesVersion() == ver_before);
+
+  // Text >= 1 KiB without any CHAVE=VALOR line -> 400.
+  std::string no_pairs(2048, 'x');
+  no_pairs += "\n";
+  SetupMockReq(&req, "/api/fs/put?path=titles.db&overwrite=1", HTTP_POST, no_pairs.data(), no_pairs.size());
+  api_fs_put_handler(&req);
+  CHECK(strcmp(g_http_mock.last_status, "400 Bad Request") == 0);
+  CHECK(ReadWholeFile(db_path, on_disk));
+  CHECK(on_disk == baseline);
+  CHECK(stat(tmp_path, &st) != 0);
+  CHECK(GetStatusTitlesVersion() == ver_before);
+  CHECK(openmc::web::file_server::fs_transfer_busy == false);
+
+  // After failures a valid upload still works (no stuck busy flag) and
+  // changes titles_version again.
+  std::string again = MakeValidTitlesDb("Again");
+  SetupMockReq(&req, "/api/fs/put?path=titles.db&overwrite=1", HTTP_POST, again.data(), again.size());
+  CHECK(api_fs_put_handler(&req) == ESP_OK);
+  CHECK(strcmp(g_http_mock.last_status, "201 Created") == 0);
+  CHECK(ReadWholeFile(db_path, on_disk));
+  CHECK(on_disk == again);
+  uint32_t ver_after = GetStatusTitlesVersion();
+  CHECK(ver_after != 0);
+  CHECK(ver_after != ver_before);
+}
+
+// 47. config.txt and config.txt.imported remain forbidden for upload, and
+// titles.db is only accepted at the SD root.
+void test_47_titles_upload_keeps_config_blocked()
+{
+  const char *body = "BOOT=Boot Card\n";
+  httpd_req_t req;
+
+  SetupMockReq(&req, "/api/fs/put?path=config.txt&overwrite=1", HTTP_POST, body, strlen(body));
+  api_fs_put_handler(&req);
+  CHECK(strcmp(g_http_mock.last_status, "403 Forbidden") == 0);
+
+  SetupMockReq(&req, "/api/fs/put?path=.sd2psx/config.txt.imported&overwrite=1", HTTP_POST, body, strlen(body));
+  api_fs_put_handler(&req);
+  CHECK(strcmp(g_http_mock.last_status, "403 Forbidden") == 0);
+
+  SetupMockReq(&req, "/api/fs/put?path=MemoryCards/PS1/titles.db&overwrite=1", HTTP_POST, body, strlen(body));
+  api_fs_put_handler(&req);
+  CHECK(strcmp(g_http_mock.last_status, "403 Forbidden") == 0);
+}
+
 int main()
 {
   strcpy(base_path, "tests_sdcard");
@@ -549,6 +797,12 @@ int main()
   printf("t39\n"); fflush(stdout); test_39_fs_delete_never_wipes_directory_contents();
   printf("t40\n"); fflush(stdout); test_40_delete_folder_without_cards();
   printf("t41\n"); fflush(stdout); test_41_delete_folder_with_subdir_rejected();
+  printf("t42\n"); fflush(stdout); test_42_protected_imported_and_channels_validation();
+  printf("t43\n"); fflush(stdout); test_43_download_html_is_attachment();
+  printf("t44\n"); fflush(stdout); test_44_keep_password_and_status_flag();
+  printf("t45\n"); fflush(stdout); test_45_titles_db_upload_valid_and_version_refresh();
+  printf("t46\n"); fflush(stdout); test_46_titles_db_upload_invalid_preserves_old();
+  printf("t47\n"); fflush(stdout); test_47_titles_upload_keeps_config_blocked();
   printf("All test_web tests passed successfully.\n");
   return 0;
 }

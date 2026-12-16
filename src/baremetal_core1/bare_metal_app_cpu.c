@@ -47,7 +47,7 @@
 #define APP_CPU_RESERVE_ROM_DATA 0
 
 #ifndef APP_CPU_STACK_SIZE
-#define APP_CPU_STACK_SIZE 512
+#define APP_CPU_STACK_SIZE 2048
 #endif
 
 #ifndef CONFIG_FREERTOS_UNICORE
@@ -182,7 +182,13 @@ bool start_app_cpu()
     if (!app_cpu_stack_ptr)
     {
         // We need to allocate the stack for the APP CPU here, since the original stack from the time when the APP CPU was initialized is now some part of the heap.
-        app_cpu_stack_ptr = (uint32_t)heap_caps_malloc(APP_CPU_STACK_SIZE, MALLOC_CAP_DMA);
+        uint32_t stack = (uint32_t)heap_caps_malloc(APP_CPU_STACK_SIZE, MALLOC_CAP_DMA);
+        if (!stack)
+        {
+            printf("APP CPU stack allocation failed (%d bytes)!\n", (int)APP_CPU_STACK_SIZE);
+            return false;
+        }
+        app_cpu_stack_ptr = stack;
 
         // Don't forget to set the stack ptr to the end of the segment
         app_cpu_stack_ptr += APP_CPU_STACK_SIZE - sizeof(size_t);

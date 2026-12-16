@@ -22,7 +22,7 @@ O OpenWirelessMC implementa a emulação completa do protocolo serial SIO do Pla
   * **Controle Atômico de Versão de Setores:** Matriz estática de rastreamento (`sector_version[1024]`) alocada em memória BSS, prevenindo perda de dados quando o console realiza gravações sucessivas e evitando fragmentação do heap.
   * **Exclusão Mútua (`StorageLock`):** Mutex recursivo que sincroniza com segurança os acessos simultâneos entre o servidor HTTP, a rotina de detecção automática de GameID e a tarefa de persistência de disco.
   * **Suporte Inteligente a Jogos Multi-Disco (Multi-Disc Parent Mapping):** Mapeamento automático de **475** títulos com múltiplos discos através de uma tabela de pais **compilada em flash** (`src/storage/parent_db.cc`, gerada por `tools/make_parent_db.py` a partir de `sdcard_assets/multidisc.txt`). Ao trocar para discos subsequentes (ex.: Disco 2 de *Final Fantasy*, *Metal Gear Solid*, *Resident Evil 2*, *Policenauts*), o sistema resolve o ID pai e monta o cartão de `MemoryCards/PS1/<pasta>/<pasta>-<canal>.mcd`, preservando o progresso contínuo sem gerar cartões vazios indesejados. **O firmware não lê nenhum arquivo do SD para isso**; um `Game2Folder.ini` em `.sd2psx/` permite renomear a pasta de um jogo.
-  * **Catálogo Global com Cache Versionado Dinâmico:** Identificação de 23.465 títulos catalogados no MicroSD em `titles.db`. O navegador cliente realiza o armazenamento local via `localStorage`, renderizando a biblioteca em menos de 5 ms sem tráfego de rede. O endpoint `/api/status` valida a versão do banco através do hash `size ^ mtime` do arquivo no SD (`titles_version`), atualizando o cache automaticamente em caso de modificação na mídia. Zero jogos comerciais hardcoded nos arquivos de firmware ou HTML.
+  * **Catálogo Global com Cache Versionado Dinâmico:** Identificação de **24.411** títulos catalogados no MicroSD em `titles.db`. O navegador cliente realiza o armazenamento local via `localStorage`, renderizando a biblioteca em menos de 5 ms sem tráfego de rede. O endpoint `/api/status` calcula o `titles_version` em tempo constante (**O(1)**, apenas `stat` do arquivo — tamanho e data de modificação — combinado a um contador de geração de upload), sem ler o arquivo inteiro, e o banco pode ser substituído pela própria interface web por **upload atômico e validado** (sem remover o cartão SD). Zero jogos comerciais hardcoded nos arquivos de firmware ou HTML.
   * **Cartão Inicial Padronizado:** O arquivo base `default.mc` é identificado e exibido oficialmente como **"Boot Card"** na interface web.
   * **Otimização Crítica de Memória DRAM:** Dimensionamento dinâmico dos buffers de transmissão/recepção Wi-Fi e pilha TCP/IP LWIP, preservando ~45 KB de DRAM interna livre para prevenir qualquer risco de esgotamento de memória (*OOM panic*) durante acessos simultâneos de rede e disco.
   * **Servidor Web Embarcado:** Interface acessível via navegador em `http://wirelessmc.local/` (ou pelo endereço IP do dispositivo), com suporte a upload, download, renomeação, criação de novos cartões formatados, desmontagem/remontagem a quente (*hot remount*) e atualização de firmware over-the-air (**Web OTA**) com verificação de cabeçalho de integridade.
@@ -42,7 +42,7 @@ Para desenvolvedores, engenheiros de firmware e analistas de código, esta seç�
 | **Troca Automática de Saves por Jogo (GameID)** | Inexistente (troca exclusivamente manual via web) | **Protocolo MemCard PRO / PicoStation (`0x21`)** | Detecta transmissões de ID de jogos emitidas por xStation, Unirom e Tonyhax, comutando automaticamente para `MemoryCards/PS1/<pasta>/<pasta>-1.mcd` com barreira multicore (`__sync_synchronize`). |
 | **Jogos Multi-Disco** | Criação de cartões vazios independentes por disco | **Tabela de pais compilada + `.sd2psx/Game2Folder.ini`** | Mapeamento de 475 títulos (FF7, MGS, RE2, etc.) redirecionando discos 2, 3 e 4 para a pasta do jogo em `MemoryCards/PS1/<pasta>/`, mantendo o progresso unificado; o override exato permite separar um disco quando desejado. |
 | **Criação de Cartões Novos Formatados** | Preenchimento com bytes nulos ou `0xFF` | **Template Autêntico Sony de Fábrica (sd2psX)** | Bloco 0 gerado a partir do padrão autêntico Sony com blocos 1–15 em `0xFF`. O PS1 e a BIOS reconhecem o cartão imediatamente como formatado sem exigir formatação manual. |
-| **Catálogo de Jogos da Interface Web** | Títulos hardcoded em C/HTML ou ausentes | **Banco `titles.db` + Cache em `localStorage`** | 23.465 títulos catalogados no SD com sincronização delta via hash atômico (`titles_version`), renderização em <5 ms e zero títulos comerciais fixos no firmware. |
+| **Catálogo de Jogos da Interface Web** | Títulos hardcoded em C/HTML ou ausentes | **Banco `titles.db` + Cache em `localStorage`** | 24.411 títulos catalogados no SD com `titles_version` calculado em O(1) (`stat` + geração de upload), upload atômico do banco pela Web UI, renderização em <5 ms e zero títulos comerciais fixos no firmware. |
 | **Consumo de Memória DRAM do ESP32** | Padrão do SDK (~10-15 KB livres, risco de OOM) | **Ajuste Fino de Buffers Wi-Fi/LWIP (~45 KB livres)** | Buffers estáticos/dinâmicos de rede reduzidos mantendo vazão máxima, eliminando travamentos (*OOM panic*) durante salvamentos pesados simultâneos ao acesso web. |
 | **Segurança na Atualização Web OTA** | Gravação direta sem validação de cabeçalho | **Validação Prévia do Descritor de Partição** | Apenas imagens com cabeçalho ESP-IDF válido para o projeto `openmc` são gravadas na partição flash de boot, prevenindo "bricking" por uploads acidentais. |
 | **Fluxo de Leitura SIO sem Perda de ACK** | Abortos bruscos em setores além de 1024 | **Manutenção Rigorosa de ACK e Tolerância de Limite** | Evita desconexão de barramento se o software da Sony sondar setores superiores durante a rotina de verificação de formatação. |
@@ -93,8 +93,8 @@ Para desenvolvedores, engenheiros de firmware e analistas de código, esta seç�
 ---
 
 ### 2.8. Catálogo Global com Cache Versionado no Navegador e Zero Hardcode
-* **Performance e Escalabilidade:** Nenhum nome de jogo comercial está embutido no código C++ ou nos arquivos HTML. Uma base completa de 23.465 títulos reside no arquivo `titles.db` no MicroSD.
-* **Cache Inteligente:** O navegador armazena os dados em `localStorage`. Ao carregar a interface web, a tabela de jogos é exibida em menos de 5 ms. O endpoint `/api/status` envia o hash atômico `titles_version` (`tamanho ^ data_modificação`). Se o arquivo físico no SD for atualizado pelo usuário, o navegador detecta a divergência e faz o download delta em segundo plano.
+* **Performance e Escalabilidade:** Nenhum nome de jogo comercial está embutido no código C++ ou nos arquivos HTML. Uma base completa de **24.411** títulos reside no arquivo `titles.db` no MicroSD.
+* **Cache Inteligente:** O navegador armazena os dados em `localStorage`. Ao carregar a interface web, a tabela de jogos é exibida em menos de 5 ms. O endpoint `/api/status` envia o `titles_version` calculado em **O(1)** (`stat` do arquivo: tamanho e data de modificação, combinados a um contador de geração de upload) — nenhuma leitura completa do `titles.db` é feita na API. Se o banco mudar (inclusive por upload pela própria Web UI), o navegador detecta a divergência e baixa a versão nova com `?v=` e `cache: no-store`.
 
 ---
 
@@ -187,7 +187,7 @@ Recomenda-se a utilização de um conversor Step-Down chaveado (Buck Converter D
 
 1. Formate o cartão MicroSD no sistema de arquivos **FAT32**.
 2. Copie **um** arquivo da pasta [`sdcard_assets/`](sdcard_assets/) para a raiz do cartão:
-   * `titles.db`: Banco de dados global de identificação de títulos (23.465 entradas), usado pela interface web.
+   * `titles.db`: Banco de dados global de identificação de títulos (**24.411 entradas**), usado pela interface web. Pode ser atualizado pela própria interface (aba Sistema → “Atualizações” → Banco de Títulos), com validação e substituição atômica, sem remover o cartão SD.
 3. Ligue o aparelho. O firmware cria sozinho a árvore de cartões:
 
 ```text
@@ -270,28 +270,30 @@ pio run
 pio run --target upload
 ```
 
-### 7.2. Pacote de Lançamento e Gravação Automatizada (v1.5)
-Os binários pré-compilados e scripts de gravação para Windows encontram-se na pasta [`releases/v1.5_package/`](releases/v1.5_package/):
+### 7.2. Pacote de Lançamento e Gravação Automatizada (v1.6.0)
+Os binários pré-compilados e scripts de gravação para Windows encontram-se na pasta [`releases/v1.6.0_package/`](releases/v1.6.0_package/) (os artefatos da linha 1.5 continuam disponíveis em `releases/v1.5_package/`):
 
 1. Conecte o ESP32 ao computador via cabo USB.
 2. Execute o script automatizado:
    ```cmd
-   cd releases\v1.5_package
+   cd releases\v1.6.0_package
    flash_windows.bat
    ```
-3. Informe a porta COM correspondente ao dispositivo. O script executará a gravação completa (`bootloader.bin`, `partitions.bin`, `ota_data_initial.bin` e `firmware_v1.5.bin`).
+3. Informe a porta COM correspondente ao dispositivo. O script executará a gravação completa (`bootloader.bin`, `partitions.bin`, `ota_data_initial.bin` e `firmware_v1.6.0.bin`).
 
 ### 7.3. Gravação Manual com esptool
 Caso prefira gravar manualmente via terminal:
 ```bash
-python -m esptool --chip esp32 --port COMx --baud 921600 --before default_reset --after hard_reset write_flash -z --flash_mode dio --flash_freq 40m --flash_size 4MB 0x1000 bootloader.bin 0x8000 partitions.bin 0xd000 ota_data_initial.bin 0x10000 firmware_v1.5.bin
+python -m esptool --chip esp32 --port COMx --baud 921600 --before default_reset --after hard_reset write_flash -z --flash_mode dio --flash_freq 40m --flash_size 4MB 0x1000 bootloader.bin 0x8000 partitions.bin 0xd000 ota_data_initial.bin 0x10000 firmware_v1.6.0.bin
 ```
 
 ### 7.4. Atualização Remota (Web OTA)
-Com o dispositivo conectado à rede local, atualizações podem ser realizadas diretamente através da interface web (`http://wirelessmc.local/`) na seção **Atualização de Firmware (Web OTA)**:
-1. Selecione o arquivo `firmware_v1.5.bin` gerado ou obtido em [`releases/`](releases/).
-2. Clique em **Atualizar Firmware**.
+Com o dispositivo conectado à rede local, atualizações podem ser realizadas diretamente através da interface web (`http://wirelessmc.local/`), na aba **Sistema**, card **“Atualizações”** (seção Firmware):
+1. Selecione o arquivo `firmware_v1.6.0.bin` gerado ou obtido em [`releases/`](releases/).
+2. Clique em **Instalar Firmware (.bin)**.
 3. O servidor validará a integridade do cabeçalho da imagem antes de comutar a partição de boot e reiniciará o microcontrolador automaticamente.
+
+O mesmo card traz a seção **Banco de Títulos**, que envia um novo `titles.db` direto para a raiz do MicroSD (validação de tamanho/conteúdo, gravação em área de staging e troca atômica; o banco atual só é substituído se o arquivo for válido) e recarrega a lista de nomes na interface sem precisar remover o cartão.
 
 ---
 
@@ -299,7 +301,9 @@ Com o dispositivo conectado à rede local, atualizações podem ser realizadas d
 
 Para consultar o histórico detalhado de alterações de cada versão, consulte o arquivo [CHANGELOG.md](CHANGELOG.md).
 
-* **v1.5.2 (Atual):** Troca a quente de Memory Cards com settle delay de 2500 ms (a BIOS do PS1 detecta a desconexão e relê o diretório sem sair da tela) e higienização visual automática de títulos multi-disco (Chrono Cross, Driver 2, Final Fantasy VII, etc., sem marcadores poluentes (Disc 1) na interface web).
+* **v1.6.0 (Atual):** Upload atômico e validado do banco de títulos (`titles.db`) direto pela interface web — gravação em arquivo de staging, validação de tamanho/conteúdo, rejeição com HTTP 400 preservando o banco atual e substituição só após aprovação, sem remover o cartão SD; nomes de exibição passam a vir exclusivamente do `titles.db`, sem nenhum título fixo no firmware ou no HTML; `titles_version` calculado em tempo constante (apenas `stat` + contador de geração de upload), eliminando a leitura completa do banco no `/api/status`, o que remove a lentidão do primeiro acesso ao HTML/API após o boot e devolve ~1 KB de DRAM; banco ampliado para 24.411 entradas com cobertura completa dos seriais da base Redump de PlayStation 1; aba Sistema reorganizada, com firmware e banco de títulos no mesmo card “Atualizações” e textos curtos.
+* **v1.5.3:** Montagem por GameID passa a varrer todos os canais da pasta do jogo (1..`MaxChannels`, com precedência do canal 1), então saves em `-2.mcd`/`-3.mcd` são montados em vez de um cartão novo em branco ser criado ao lado; arquivo de cartão com tamanho diferente de 128 KiB vai para `<nome>.invalid` em vez de ser sobrescrito com `"wb"`; mover cartão entre pastas preserva o número do canal quando o destino está livre; configuração de rede (`mode`, `ssid`, `password`) passa para a NVS do ESP32, sobrevivendo a trocar/formatar/remover o SD; `/api/ota` recusa imagens maiores que a partição de OTA (HTTP 413) antes de apagar setores e aborta com `esp_ota_abort()` nos caminhos de erro.
+* **v1.5.2:** Troca a quente de Memory Cards com settle delay de 2500 ms (a BIOS do PS1 detecta a desconexão e relê o diretório sem sair da tela) e higienização visual automática de títulos multi-disco (Chrono Cross, Driver 2, Final Fantasy VII, etc., sem marcadores poluentes (Disc 1) na interface web).
 * **v1.5.1:** Correções de integridade e de documentação sobre a 1.5.0: cartão de boot inválido passa a ser preservado como `BootCard-1.mcd.invalid` em vez de sobrescrito; `/api/rename` exige nome simples e a **mesma extensão** do cartão; `/api/card/name` valida pasta e canal; a allowlist de `/api/fs/*` deixa de aceitar `*.mcd`/`*.ini`/`*.bak` fora de `MemoryCards/PS1`, `.sd2psx` e `games`; `/api/fs/delete` só remove pasta quando não há Memory Card dentro (os rótulos `[ChannelName]` vão junto; raízes como `.sd2psx` só saem vazias); o upload de `/api/fs/put` não segura mais o `StorageLock` durante o recebimento; `/api/status` conta os cartões em `MemoryCards/PS1` e a versão vem do app descriptor; cartões criados com nome livre voltam para `UserCards` com o nome em `[ChannelName]`. Documentação reescrita (475 pares compilados, layout `MemoryCards/PS1`, atualização da 1.4 pelo `migrate_sd.py`).
 * **v1.5.0:** Nova arquitetura de navegação centrada em `/MemoryCards/PS1/`, duplicação de cartões com incremento automático de canal (`POST /api/card/duplicate`), renomeação segura de saves com checagem de colisão e proteção de cartão ativo (`POST /api/rename`), ordenação natural e alfanumérica de títulos sem poluição por tags de região, contadores de cartões por subpasta, filtro dinâmico de pastas (Todas / Com Saves / Vazias), exclusão assíncrona AJAX com notificação toast e decodificação percentual de URIs (`Percent-Decode`), padronização visual dos botões de ação e expansão de capacidade da pilha do servidor web.
 * **v1.4.0:** Realinhamento do layout GameID `0x21` (tick 2 comprimento, tick 3+ caracteres), streaming contínuo no FastRead `0x42` até desasserção de SEL, recuperação automática e validação estrita de integridade para `default.mc` (com regeneração do asset Sony com checksum `0x0E`), liberação de barramento SPI em falhas de montagem e unmount, restauração do flag `0x08` ("diretório não lido") após escrita no setor 0, buffer SSID expandido para 32 caracteres completos, stubs de teste host atualizados e sincronização de XTAL para 40 MHz.

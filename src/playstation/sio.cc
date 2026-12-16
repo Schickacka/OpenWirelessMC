@@ -14,6 +14,8 @@ namespace openmc
         uint64_t DRAM_ATTR event_ticks;
         bool DRAM_ATTR pad_enabled = false;
         bool DRAM_ATTR memory_card_enabled = true;
+        volatile bool DRAM_ATTR desired_memory_card_enabled = true;
+        bool DRAM_ATTR core1_online = false;
         bool DRAM_ATTR net_yaroze_enabled = false;
 
         void IRAM_ATTR GoIdle()
@@ -138,23 +140,39 @@ namespace openmc
         {
             if (enable)
             {
+                // Intent first, barrier, then state: the Core 1 handler tail
+                // reads desired_memory_card_enabled to decide re-enabling.
+                desired_memory_card_enabled = true;
+                __sync_synchronize();
                 current_command = PS1_SIOCommands::Idle;
                 GoIdle();
                 memory_card_enabled = true;
+                __sync_synchronize();
                 spi::Enable();
-                // Clear any pending interrupt on SEL pin before enabling
-                REG_WRITE(GPIO_STATUS1_W1TC_REG, (1ULL << (kSEL_Pin - 32)));
-                GPIO.pin[kSEL_Pin].int_ena = BIT(0);
+                if (spi::interrupt_installed)
+                {
+                    // Clear any pending interrupt on SEL pin before enabling
+                    REG_WRITE(GPIO_STATUS1_W1TC_REG, (1ULL << (kSEL_Pin - 32)));
+                    GPIO.pin[kSEL_Pin].int_ena = BIT(0);
+                }
+                // Before InstallInterrupt() the IRQ stays masked on purpose:
+                // main() re-calls this after hooks, stall and Core 1 are up.
             }
             else
             {
-                memory_card_enabled = false;
-                spi::Disable();
+                // Mask the pin IRQ first so no new transaction can start,
+                // then publish intent and state to Core 1.
                 GPIO.pin[kSEL_Pin].int_ena = 0;
+                desired_memory_card_enabled = false;
+                __sync_synchronize();
+                memory_card_enabled = false;
+                __sync_synchronize();
+                spi::Disable();
                 // Clear any pending interrupt on SEL pin while disabled
                 REG_WRITE(GPIO_STATUS1_W1TC_REG, (1ULL << (kSEL_Pin - 32)));
                 current_command = PS1_SIOCommands::Idle;
                 GoIdle();
+                __sync_synchronize();
             }
         }
     } // namespace sio

@@ -47,29 +47,40 @@ namespace openmc
                 }
             }
 
-            void Init(void)
+            bool Init(void)
             {
+                // No ESP_ERROR_CHECK in Wi-Fi init (see client.cc): log and
+                // return false so the memory card keeps working offline.
                 //Initialize NVS
                 esp_err_t ret = nvs_flash_init();
                 if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND)
                 {
-                    ESP_ERROR_CHECK(nvs_flash_erase());
-                    ret = nvs_flash_init();
+                    ret = nvs_flash_erase();
+                    if (ret == ESP_OK)
+                    {
+                        ret = nvs_flash_init();
+                    }
                 }
-                ESP_ERROR_CHECK(ret);
+                if (ret != ESP_OK)
+                {
+                    ESP_LOGE(kLogPrefix, "Wi-Fi AP init: NVS unavailable (0x%x); network disabled, memory card unaffected", ret);
+                    return false;
+                }
 
                 ESP_LOGI(kLogPrefix, "ESP_WIFI_MODE_AP");
 
                 ret = esp_netif_init();
                 if (ret != ESP_OK && ret != ESP_ERR_INVALID_STATE)
                 {
-                    ESP_ERROR_CHECK(ret);
+                    ESP_LOGE(kLogPrefix, "Wi-Fi AP init: esp_netif_init failed (0x%x)", ret);
+                    return false;
                 }
 
                 ret = esp_event_loop_create_default();
                 if (ret != ESP_OK && ret != ESP_ERR_INVALID_STATE)
                 {
-                    ESP_ERROR_CHECK(ret);
+                    ESP_LOGE(kLogPrefix, "Wi-Fi AP init: event loop failed (0x%x)", ret);
+                    return false;
                 }
 
                 esp_netif_t *ap_netif = esp_netif_create_default_wifi_ap();
@@ -79,9 +90,22 @@ namespace openmc
                 }
 
                 wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
-                ESP_ERROR_CHECK(esp_wifi_init(&cfg));
+                ret = esp_wifi_init(&cfg);
+                if (ret != ESP_OK)
+                {
+                    ESP_LOGE(kLogPrefix, "Wi-Fi AP init: esp_wifi_init failed (0x%x)", ret);
+                    if (ap_netif) esp_netif_destroy(ap_netif);
+                    return false;
+                }
 
-                ESP_ERROR_CHECK(esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &event_handler, NULL, NULL));
+                ret = esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &event_handler, NULL, NULL);
+                if (ret != ESP_OK)
+                {
+                    ESP_LOGE(kLogPrefix, "Wi-Fi AP init: handler register failed (0x%x)", ret);
+                    esp_wifi_deinit();
+                    if (ap_netif) esp_netif_destroy(ap_netif);
+                    return false;
+                }
                 /*wifi_config_t wifi_config = {
                     EXAMPLE_ESP_WIFI_SSID,
                     EXAMPLE_ESP_WIFI_PASS,
@@ -118,9 +142,16 @@ namespace openmc
                     wifi_config.ap.authmode = WIFI_AUTH_WPA2_PSK;
                 }
 
-                ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_AP));
-                ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &wifi_config));
-                ESP_ERROR_CHECK(esp_wifi_start());
+                ret = esp_wifi_set_mode(WIFI_MODE_AP);
+                if (ret == ESP_OK) ret = esp_wifi_set_config(WIFI_IF_AP, &wifi_config);
+                if (ret == ESP_OK) ret = esp_wifi_start();
+                if (ret != ESP_OK)
+                {
+                    ESP_LOGE(kLogPrefix, "Wi-Fi AP init: start failed (0x%x); network disabled, memory card unaffected", ret);
+                    esp_wifi_deinit();
+                    if (ap_netif) esp_netif_destroy(ap_netif);
+                    return false;
+                }
 
                 strcpy(wifi::ip_address, "192.168.4.1");
                 memset(wifi::ssid, 0, sizeof(wifi::ssid));
@@ -133,6 +164,7 @@ namespace openmc
                          (wifi_config.ap.authmode == WIFI_AUTH_OPEN) ? "open" : "WPA2", wifi_config.ap.channel, wifi::ip_address);
 
                 wifi::ready = true;
+                return true;
             }
         } // access_point
 

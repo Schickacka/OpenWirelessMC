@@ -21,12 +21,13 @@ namespace openmc {
    Settings settings;
  }
  namespace sio {
-   uint64_t event_ticks; bool memory_card_enabled = true; bool pad_enabled; bool net_yaroze_enabled;
+   uint64_t event_ticks; bool memory_card_enabled = true; volatile bool desired_memory_card_enabled = true; bool core1_online = true; bool pad_enabled; bool net_yaroze_enabled;
    int set_calls = 0;
-   void SetMemoryCardEmulation(bool e){ memory_card_enabled = e; set_calls++; }
+   void SetMemoryCardEmulation(bool e){ memory_card_enabled = e; desired_memory_card_enabled = e; set_calls++; }
    namespace memory_card {
      uint8_t memory_card_ram[131072]; uint16_t sector_version[1024]; uint8_t flag; uint16_t sector;
      uint8_t game_id[256]; uint8_t game_id_length; volatile bool game_id_updated;
+     volatile uint32_t game_id_generation; volatile uint32_t commit_generation;
      uint64_t volatile last_tick; uint64_t volatile last_write_tick; bool committed_to_storage = true; bool skip_ack;
      McTraceEntry trace_ring[32]; volatile uint32_t trace_write_idx, trace_read_idx, pad_poll_count, abort_byte0_count;
      void GoIdle(){}
@@ -46,6 +47,8 @@ namespace openmc {
 struct HttpMockState {
   char last_status[64];
   char last_content_type[64];
+  char hdr_nosniff[64];
+  char hdr_disposition[256];
   char response_body[8192];
   size_t response_body_len;
   int error_code;
@@ -55,6 +58,8 @@ struct HttpMockState {
   void Reset() {
     last_status[0] = '\0';
     last_content_type[0] = '\0';
+    hdr_nosniff[0] = '\0';
+    hdr_disposition[0] = '\0';
     response_body[0] = '\0';
     response_body_len = 0;
     error_code = 0;
@@ -99,13 +104,21 @@ esp_err_t httpd_resp_send_err(httpd_req_t *req, httpd_err_code_t code, const cha
     case HTTPD_400_BAD_REQUEST: status_str = "400 Bad Request"; break;
     case HTTPD_403_FORBIDDEN: status_str = "403 Forbidden"; break;
     case HTTPD_404_NOT_FOUND: status_str = "404 Not Found"; break;
+    case HTTPD_408_REQ_TIMEOUT: status_str = "408 Request Timeout"; break;
     case HTTPD_500_INTERNAL_SERVER_ERROR: status_str = "500 Internal Server Error"; break;
     default: break;
   }
   snprintf(g_http_mock.last_status, sizeof(g_http_mock.last_status), "%s", status_str);
   return ESP_FAIL;
 }
-esp_err_t httpd_resp_set_hdr(httpd_req_t*, const char*, const char*) {
+esp_err_t httpd_resp_set_hdr(httpd_req_t*, const char* key, const char* value) {
+  if (key && value) {
+    if (strcmp(key, "X-Content-Type-Options") == 0) {
+      strlcpy(g_http_mock.hdr_nosniff, value, sizeof(g_http_mock.hdr_nosniff));
+    } else if (strcmp(key, "Content-Disposition") == 0) {
+      strlcpy(g_http_mock.hdr_disposition, value, sizeof(g_http_mock.hdr_disposition));
+    }
+  }
   return ESP_OK;
 }
 int httpd_req_recv(httpd_req_t*, char* buf, size_t max_len) {

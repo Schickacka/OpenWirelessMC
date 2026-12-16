@@ -49,26 +49,88 @@ namespace openmc
 
     static char pending_game_id[64] = {0};
     static char last_game_id[64] = {0};
+    // Retry budget for a GameID switch that failed transiently (SD not
+    // ready, folder/create/load failure). Task_Write retries every
+    // kPendingRetryMs up to kPendingMaxRetries times, then stops until a
+    // new GameID arrives or ApplyPendingGameID() (remount) resets it.
+    static const uint32_t kPendingRetryMs = 5000;
+    static const unsigned kPendingMaxRetries = 24;
+    static uint32_t pending_next_retry_ms = 0;
+    static unsigned pending_retry_count = 0;
+    static uint32_t last_consumed_game_id_generation = 0;
+
+    static bool AnySectorDirty()
+    {
+      for (size_t i = 0; i < kCardSectorCount; i++)
+      {
+        if (sio::memory_card::sector_version[i] != saved_version[i])
+        {
+          return true;
+        }
+      }
+      return false;
+    }
 
     static void RememberPendingGameID(const char *game_id_str)
     {
       if (game_id_str && game_id_str[0] != '\0')
       {
+        if (strcasecmp(pending_game_id, game_id_str) != 0)
+        {
+          pending_retry_count = 0;
+          pending_next_retry_ms = 0;
+        }
         strlcpy(pending_game_id, game_id_str, sizeof(pending_game_id));
-        ESP_LOGI(kLogPrefix, "RememberPendingGameID: saved '%s' for when SD is ready\n", pending_game_id);
+        ESP_LOGI(kLogPrefix, "RememberPendingGameID: saved '%s' for retry when storage is ready\n", pending_game_id);
       }
     }
 
-    static void ApplyPendingGameID()
+    static void ClearPendingGameID()
+    {
+      pending_game_id[0] = '\0';
+      pending_next_retry_ms = 0;
+      pending_retry_count = 0;
+    }
+
+    bool ApplyPendingGameID()
     {
       if (pending_game_id[0] != '\0')
       {
         char gid[64];
         strlcpy(gid, pending_game_id, sizeof(gid));
-        pending_game_id[0] = '\0';
+        ClearPendingGameID();
         ESP_LOGI(kLogPrefix, "ApplyPendingGameID: applying saved GameID '%s'\n", gid);
-        SwitchToGameID(gid);
+        return SwitchToGameID(gid);
       }
+      return false;
+    }
+
+    bool TickPendingGameIDRetry(uint32_t now_ms)
+    {
+      if (pending_game_id[0] == '\0' || !ready ||
+          pending_retry_count >= kPendingMaxRetries)
+      {
+        return false;
+      }
+      if (pending_next_retry_ms == 0)
+      {
+        uint32_t next = now_ms + kPendingRetryMs;
+        pending_next_retry_ms = (next != 0) ? next : 1;
+        return false;
+      }
+      if ((int32_t)(now_ms - pending_next_retry_ms) >= 0)
+      {
+        char gid[64];
+        strlcpy(gid, pending_game_id, sizeof(gid));
+        pending_retry_count++;
+        uint32_t next = now_ms + kPendingRetryMs;
+        pending_next_retry_ms = (next != 0) ? next : 1;
+        ESP_LOGW(kLogPrefix, "Retrying pending GameID '%s' (attempt %u/%u)\n",
+                 gid, pending_retry_count, kPendingMaxRetries);
+        SwitchToGameID(gid);
+        return true;
+      }
+      return false;
     }
 
     static void MarkAllSectorsSaved()
@@ -462,8 +524,13 @@ namespace openmc
         fprintf(out, "%u=%s\n", channel, clean_name);
       }
 
-      fflush(out);
-      fsync(fileno(out));
+      if (fflush(out) != 0 || fsync(fileno(out)) != 0)
+      {
+        ESP_LOGE(kLogPrefix, "WriteFolderChannelName: sync of '%s' failed (errno %d)\n", temp_path, errno);
+        fclose(out);
+        unlink(temp_path);
+        return false;
+      }
       fclose(out);
 
       char bak_path[kCardPathMax + 8];
@@ -564,8 +631,13 @@ namespace openmc
       }
 
       fclose(in);
-      fflush(out);
-      fsync(fileno(out));
+      if (fflush(out) != 0 || fsync(fileno(out)) != 0)
+      {
+        ESP_LOGE(kLogPrefix, "RemoveFolderChannelName: sync of '%s' failed (errno %d)\n", temp_path, errno);
+        fclose(out);
+        unlink(temp_path);
+        return false;
+      }
       fclose(out);
 
       char bak_path[kCardPathMax + 8];
@@ -743,6 +815,22 @@ namespace openmc
       return checksum == header[sizeof(header) - 1];
     }
 
+    // Refills dest with the safe blank Sony template. Used only after a
+    // mid-read failure has already overwritten part of the RAM image: the
+    // slot stays disabled rather than serving a half-old/half-new card.
+    static void FillWithSafeTemplate(uint8_t *dest)
+    {
+      memcpy(dest, ps1_empty_card, sizeof(ps1_empty_card));
+      if (kCardSizeBytes > sizeof(ps1_empty_card))
+      {
+        memset(dest + sizeof(ps1_empty_card), 0xFF, kCardSizeBytes - sizeof(ps1_empty_card));
+      }
+      for (size_t i = 0; i < kCardSectorCount; i++)
+      {
+        sio::memory_card::sector_version[i] = 0;
+      }
+    }
+
     static bool LoadCardImpl(const char *filepath, void *destination, uint32_t settle_ms)
     {
       StorageLock lock;
@@ -773,18 +861,60 @@ namespace openmc
         return false;
       }
 
+      // Validate the image from the very handle we will read, before the
+      // current card is flushed/unmounted or emulation is touched: size
+      // already checked by stat; now header 'MC' + sector-0 checksum.
+      // An invalid image leaves the mounted card completely untouched.
+      {
+        uint8_t header[kCardSectorSize];
+        if (fread(header, 1, sizeof(header), f) != sizeof(header))
+        {
+          ESP_LOGE(kLogPrefix, "Could not read card header of '%s'\n", path);
+          fclose(f);
+          return false;
+        }
+        uint8_t checksum = 0;
+        for (size_t i = 0; i < sizeof(header) - 1; i++)
+        {
+          checksum ^= header[i];
+        }
+        if (header[0] != 'M' || header[1] != 'C' || checksum != header[sizeof(header) - 1])
+        {
+          ESP_LOGE(kLogPrefix, "Invalid card image '%s' (bad header/checksum); keeping current card mounted.\n", path);
+          fclose(f);
+          return false;
+        }
+        if (fseek(f, 0, SEEK_SET) != 0)
+        {
+          fclose(f);
+          return false;
+        }
+      }
+
       if (!FlushPending())
       {
-        ESP_LOGE(kLogPrefix, "Could not save the current card; keeping it mounted.\n");
-        fclose(f);
-        return false;
+        if (loaded_file_path[0] != '\0')
+        {
+          ESP_LOGE(kLogPrefix, "Could not save the current card; keeping it mounted.\n");
+          fclose(f);
+          return false;
+        }
+        // Nothing is mounted, so the dirty sectors have no file to flush
+        // to: they are orphaned by definition. Discard them explicitly
+        // here (the caller decides; FlushPending itself never silently
+        // discards) and let the new card load proceed.
+        ESP_LOGW(kLogPrefix, "LoadCardImpl: pending sectors have no mounted card to flush to; discarding them explicitly before loading '%s'.\n", path);
+        MarkAllSectorsSaved();
+        sio::memory_card::committed_to_storage = true;
       }
 
       bool was_mounted = (loaded_file_path[0] != '\0');
+      char previous_path[CONFIG_FATFS_MAX_LFN + 1];
+      strlcpy(previous_path, loaded_file_path, sizeof(previous_path));
       sio::SetMemoryCardEmulation(false);
       if (was_mounted)
       {
-        ESP_LOGI(kLogPrefix, "Unmounting current card '%s' for clean bus disconnect.\n", loaded_file_path);
+        ESP_LOGI(kLogPrefix, "Unmounting current card '%s' for clean bus disconnect.\n", previous_path);
         loaded_file_path[0] = '\0';
         vTaskDelay(MsToTicks(kHotSwapSettleMs));
       }
@@ -793,13 +923,44 @@ namespace openmc
         vTaskDelay(MsToTicks(settle_ms));
       }
 
-      size_t got = fread(dest, 1, kCardSizeBytes, f);
+      // A Core 1 write that landed between FlushPending() and the disable
+      // above is still only in RAM. Abort and re-enable with the old card
+      // intact instead of overwriting those sectors with the new image.
+      if (was_mounted && AnySectorDirty())
+      {
+        ESP_LOGE(kLogPrefix, "LoadCardImpl: a write landed while unmounting '%s'; aborting load, card kept mounted.\n", previous_path);
+        strlcpy(loaded_file_path, previous_path, sizeof(loaded_file_path));
+        sio::SetMemoryCardEmulation(true);
+        fclose(f);
+        return false;
+      }
+
+      // Read the full image in a loop: a single short fread is not EOF,
+      // the loop only stops on a real error/empty read.
+      size_t got_total = 0;
+      while (got_total < kCardSizeBytes)
+      {
+        size_t got = fread(dest + got_total, 1, kCardSizeBytes - got_total, f);
+        if (got == 0)
+        {
+          break;
+        }
+        got_total += got;
+      }
+      bool read_error = ferror(f) != 0;
       fclose(f);
 
-      if (got != kCardSizeBytes)
+      if (got_total != kCardSizeBytes)
       {
-        ESP_LOGE(kLogPrefix, "Short read (%u bytes)! Card unloaded.\n", (unsigned)got);
+        // dest is already partly overwritten: never serve the torn image.
+        // Keep emulation disabled, clear the loaded path, refill dest with
+        // the safe blank template and log the recovery explicitly. A later
+        // mount/GameID retry loads a whole card and re-enables emulation.
+        ESP_LOGE(kLogPrefix, "Short read (%u of %d bytes, err=%d) loading '%s'! Slot left DISABLED with a blank template; loaded path cleared.\n",
+                 (unsigned)got_total, (int)kCardSizeBytes, read_error ? 1 : 0, path);
         loaded_file_path[0] = '\0';
+        FillWithSafeTemplate(dest);
+        MarkAllSectorsSaved();
         sio::memory_card::committed_to_storage = true;
         return false;
       }
@@ -852,9 +1013,9 @@ namespace openmc
       {
         ok = false;
       }
-      if (ok)
+      if (ok && fsync(fileno(f)) != 0)
       {
-        fsync(fileno(f));
+        ok = false;
       }
       if (fclose(f) != 0)
       {
@@ -884,24 +1045,37 @@ namespace openmc
 
       uint32_t write_start_time = (uint32_t)system::timer::timestamp;
 
+      // In-place persistence only: validate the exact size and open "r+b".
+      // There is deliberately no "wb" fallback over an existing card: "wb"
+      // truncates to 0 before a single sector lands, so a power loss in
+      // that window destroys the file while RAM still holds the only copy.
+      // On any open failure the dirty sectors stay dirty for the retry.
+      struct stat st;
+      if (stat(loaded_file_path, &st) != 0 || st.st_size != (off_t)kCardSizeBytes)
+      {
+        ESP_LOGE(kLogPrefix, "WriteFile: '%s' missing or not %d bytes; keeping sectors dirty\n",
+                 loaded_file_path, (int)kCardSizeBytes);
+        return -1;
+      }
+
       FILE *f = fopen(loaded_file_path, "r+b");
       if (!f)
       {
-        f = fopen(loaded_file_path, "wb");
-        if (!f)
-        {
-          ESP_LOGE(kLogPrefix, "Error opening file %s (errno %d)\n", loaded_file_path, errno);
-          return -1;
-        }
-        for (size_t i = 0; i < kCardSectorCount; i++)
-        {
-          saved_version[i] = (uint16_t)(sio::memory_card::sector_version[i] - 1);
-        }
+        ESP_LOGE(kLogPrefix, "Error opening file %s (errno %d)\n", loaded_file_path, errno);
+        return -1;
       }
 
       int result = 0;
       int sectors_written = 0;
       uint8_t sector_buffer[kCardSectorSize];
+
+      // Promotion bookkeeping without per-flush heap allocation: a 128 B
+      // bitmap (which sectors were written in this pass) plus the snapshot
+      // version per sector, kept in BSS. saved_version is only advanced
+      // after fflush+fsync+fclose all succeed.
+      uint32_t written_bits[kCardSectorCount / 32];
+      memset(written_bits, 0, sizeof(written_bits));
+      static uint16_t written_version[kCardSectorCount];
 
       for (size_t s = 0; s < kCardSectorCount; s++)
       {
@@ -911,14 +1085,26 @@ namespace openmc
           continue;
         }
 
-        for (int attempt = 0; attempt < 4; attempt++)
+        // Stable snapshot: retry until the version brackets the copy. If
+        // the sector never stabilizes in this pass, skip it and leave it
+        // dirty; persisting a torn copy is worse than retrying next flush.
+        bool stable = false;
+        for (int attempt = 0; attempt < 8; attempt++)
         {
           version = sio::memory_card::sector_version[s];
+          __sync_synchronize();
           memcpy(sector_buffer, &sio::memory_card::memory_card_ram[s * kCardSectorSize], kCardSectorSize);
+          __sync_synchronize();
           if (version == sio::memory_card::sector_version[s])
           {
+            stable = true;
             break;
           }
+        }
+        if (!stable)
+        {
+          ESP_LOGW(kLogPrefix, "WriteFile: sector %d never stabilized, skipping this pass (stays dirty)\n", (int)s);
+          continue;
         }
 
         if (fseek(f, (long)s * kCardSectorSize, SEEK_SET) != 0 ||
@@ -929,21 +1115,46 @@ namespace openmc
           break;
         }
 
-        saved_version[s] = version;
+        written_bits[s / 32] |= (uint32_t)1 << (s % 32);
+        written_version[s] = version;
         sectors_written++;
       }
 
-      if (result == 0 && fflush(f) != 0)
+      // Everything below decides durability: only a fully successful
+      // fflush+fsync+fclose earns the saved_version promotion. On sync
+      // failure nothing is promoted and the retry rewrites the same sectors.
+      bool synced = false;
+      if (fflush(f) != 0)
       {
-        result = -3;
+        if (result == 0) result = -3;
+        ESP_LOGE(kLogPrefix, "WriteFile: fflush failed (errno %d)\n", errno);
       }
-      if (result == 0)
+      else if (fsync(fileno(f)) != 0)
       {
-        fsync(fileno(f));
+        if (result == 0) result = -3;
+        ESP_LOGE(kLogPrefix, "WriteFile: fsync failed (errno %d)\n", errno);
       }
-      if (fclose(f) != 0 && result == 0)
+      else
       {
-        result = -3;
+        synced = true;
+      }
+
+      if (fclose(f) != 0)
+      {
+        if (result == 0) result = -3;
+        synced = false;
+        ESP_LOGE(kLogPrefix, "WriteFile: fclose failed (errno %d)\n", errno);
+      }
+
+      if (synced)
+      {
+        for (size_t s = 0; s < kCardSectorCount; s++)
+        {
+          if (written_bits[s / 32] & ((uint32_t)1 << (s % 32)))
+          {
+            saved_version[s] = written_version[s];
+          }
+        }
       }
 
       if (result == 0)
@@ -963,24 +1174,68 @@ namespace openmc
     {
       StorageLock lock;
 
-      if (sio::memory_card::committed_to_storage)
-      {
-        return true;
-      }
-
-      if (!ready || loaded_file_path[0] == '\0')
+      // Authoritative check is the per-sector versions, not the boolean:
+      // a Core 1 commit landing after the last check flips the boolean
+      // back to false by itself, while a flush that included a same-flush
+      // commit leaves the boolean false with nothing dirty. The loop below
+      // resolves both without ever spinning on a permanent "pending".
+      if (!AnySectorDirty())
       {
         sio::memory_card::committed_to_storage = true;
         return true;
       }
 
-      sio::memory_card::committed_to_storage = true;
-      if (WriteFile() == 0)
+      if (!ready || loaded_file_path[0] == '\0')
       {
-        return true;
+        // Dirty sectors with nowhere to go: report failure and keep the
+        // dirty state visible. Never silently mark committed here; the
+        // caller that discards (explicit log in LoadCardImpl when nothing
+        // is mounted) is the one entitled to decide.
+        ESP_LOGE(kLogPrefix, "FlushPending: sectors are dirty but no card/SD is ready; keeping them pending\n");
+        sio::memory_card::committed_to_storage = false;
+        return false;
       }
 
-      sio::memory_card::committed_to_storage = false;
+      // Mark clean BEFORE writing: a Core 1 commit during WriteFile flips
+      // committed_to_storage back to false and bumps commit_generation, so
+      // it is detected after the write instead of being overwritten. (This
+      // assignment must stay before WriteFile; removing it was the bug
+      // that left the flag forever reporting pending after a good flush.)
+      for (int pass = 0; pass < 3; pass++)
+      {
+        uint32_t gen_before = sio::memory_card::commit_generation;
+        __sync_synchronize();
+        sio::memory_card::committed_to_storage = true;
+        __sync_synchronize();
+        if (WriteFile() != 0)
+        {
+          sio::memory_card::committed_to_storage = false;
+          return false;
+        }
+        __sync_synchronize();
+        if (!AnySectorDirty() && sio::memory_card::commit_generation == gen_before)
+        {
+          // No commit landed during this pass and nothing is dirty: the
+          // flush is complete. committed_to_storage was set before the
+          // write and nothing flipped it, so it correctly stays true.
+          return true;
+        }
+        if (!AnySectorDirty())
+        {
+          // A commit landed during the pass but its sector(s) were still
+          // written by it; loop once more to confirm stability quietly.
+          continue;
+        }
+        // Sectors remain dirty (new commit during flush, or a sector that
+        // never stabilized). Retry within this call a bounded number of
+        // times; if still dirty, report honestly instead of fake success.
+        sio::memory_card::committed_to_storage = false;
+      }
+      if (!AnySectorDirty())
+      {
+        sio::memory_card::committed_to_storage = true;
+        return true;
+      }
       return false;
     }
 
@@ -1108,48 +1363,80 @@ namespace openmc
         return false;
       }
 
-      const char *p = raw_id;
-      while (*p)
+      // Bounded scan: every index is proven against len first (the old
+      // version read p[1..3] past the NUL on short inputs). A candidate is
+      // accepted only as a whole token: a 4-letter prefix, one optional
+      // separator, then exactly 5 serial digits (a '.' between digit
+      // groups, as in "SLUS_012.34", is dropped). The characters right
+      // before the prefix and right after the serial must not be
+      // alphanumeric, so words that merely contain letters+digits (or a
+      // 6-digit serial) are not mistaken for a GameID.
+      const size_t len = strlen(raw_id);
+      for (size_t i = 0; i + 4 <= len; i++)
       {
-        if (isalpha((unsigned char)p[0]) && isalpha((unsigned char)p[1]) &&
-            isalpha((unsigned char)p[2]) && isalpha((unsigned char)p[3]))
+        if (!isalpha((unsigned char)raw_id[i]) || !isalpha((unsigned char)raw_id[i + 1]) ||
+            !isalpha((unsigned char)raw_id[i + 2]) || !isalpha((unsigned char)raw_id[i + 3]))
         {
-          char prefix[5];
-          prefix[0] = (char)toupper((unsigned char)p[0]);
-          prefix[1] = (char)toupper((unsigned char)p[1]);
-          prefix[2] = (char)toupper((unsigned char)p[2]);
-          prefix[3] = (char)toupper((unsigned char)p[3]);
-          prefix[4] = '\0';
+          continue;
+        }
+        if (i > 0 && isalnum((unsigned char)raw_id[i - 1]))
+        {
+          continue;
+        }
 
-          const char *digits = p + 4;
-          while (*digits == '_' || *digits == '-' || *digits == ' ')
-          {
-            digits++;
-          }
+        size_t j = i + 4;
+        if (j < len && (raw_id[j] == '-' || raw_id[j] == '_' || raw_id[j] == '.' || raw_id[j] == ' '))
+        {
+          j++;
+        }
 
-          char num[16];
-          size_t num_len = 0;
-          while (*digits && num_len < sizeof(num) - 1)
+        char num[6];
+        size_t num_len = 0;
+        size_t k = j;
+        while (k < len)
+        {
+          unsigned char c = (unsigned char)raw_id[k];
+          if (isdigit(c))
           {
-            if (isdigit((unsigned char)*digits))
+            if (num_len >= sizeof(num))
             {
-              num[num_len++] = *digits;
+              num_len++; // 6th digit: serial too long, candidate invalid
             }
-            else if (*digits != '.')
+            else
             {
-              break;
+              num[num_len] = (char)c;
             }
-            digits++;
+            num_len++;
+            k++;
           }
-          num[num_len] = '\0';
-
-          if (num_len >= 3)
+          else if (c == '.' && num_len > 0 && k + 1 < len && isdigit((unsigned char)raw_id[k + 1]))
           {
-            snprintf(out, out_len, "%s-%s", prefix, num);
-            return true;
+            k++; // intra-serial dot, dropped
+          }
+          else
+          {
+            break;
           }
         }
-        p++;
+
+        if (num_len != 5)
+        {
+          continue;
+        }
+        if (k < len && isalnum((unsigned char)raw_id[k]))
+        {
+          continue;
+        }
+
+        char prefix[5];
+        for (size_t t = 0; t < 4; t++)
+        {
+          prefix[t] = (char)toupper((unsigned char)raw_id[i + t]);
+        }
+        prefix[4] = '\0';
+        num[5] = '\0';
+        snprintf(out, out_len, "%s-%s", prefix, num);
+        return true;
       }
       return false;
     }
@@ -1195,10 +1482,16 @@ namespace openmc
       }
 
       struct stat st;
-      if (stat(out_path, &st) == 0 && st.st_size == (off_t)kCardSizeBytes)
+      if (stat(out_path, &st) == 0)
       {
-        *out_exists = true;
-        return true;
+        if (st.st_size == (off_t)kCardSizeBytes)
+        {
+          *out_exists = true;
+          return true;
+        }
+        // Wrong size (interrupted copy): never truncate it with "wb".
+        // Same D6 quarantine as the boot/other creation paths.
+        MoveAsideInvalidFile(out_path);
       }
 
       return CreateBlankFormattedCard(out_path);
@@ -1230,6 +1523,7 @@ namespace openmc
       if (!ResolveCardFolder(clean_id, folder, sizeof(folder), NULL, NULL))
       {
         ESP_LOGE(kLogPrefix, "SwitchToGameID: Failed to resolve folder for '%s'\n", clean_id);
+        RememberPendingGameID(clean_id);
         return false;
       }
 
@@ -1239,10 +1533,12 @@ namespace openmc
       {
         if (!EnsureGameFolder(folder))
         {
+          RememberPendingGameID(clean_id);
           return false;
         }
         if (!BuildGameCardPath(folder, 1, ".mcd", target_path, sizeof(target_path)))
         {
+          RememberPendingGameID(clean_id);
           return false;
         }
         // Um .mcd de tamanho errado (copia interrompida) nao pode ser
@@ -1251,6 +1547,7 @@ namespace openmc
         if (!CreateBlankFormattedCard(target_path))
         {
           ESP_LOGE(kLogPrefix, "SwitchToGameID: could not create '%s'\n", target_path);
+          RememberPendingGameID(clean_id);
           return false;
         }
       }
@@ -1261,6 +1558,7 @@ namespace openmc
 
       if (strcasecmp(loaded_file_path, target_path) == 0)
       {
+        ClearPendingGameID();
         if (last_game_id[0] != '\0' && strcasecmp(last_game_id, clean_id) == 0)
         {
           // O console releu o GameID que ja esta montado (jogo reconsultando a
@@ -1280,8 +1578,17 @@ namespace openmc
         return true;
       }
 
+      // last_game_id is only published after a successful load: claiming
+      // the new ID before the load made a later identical GameID take the
+      // same-path shortcut above even though nothing was mounted.
+      if (!LoadCardFromFile(target_path, sio::memory_card::memory_card_ram))
+      {
+        RememberPendingGameID(clean_id);
+        return false;
+      }
       strlcpy(last_game_id, clean_id, sizeof(last_game_id));
-      return LoadCardFromFile(target_path, sio::memory_card::memory_card_ram);
+      ClearPendingGameID();
+      return true;
     }
 
     bool PlaceUserCard(const char *from_folder, unsigned from_channel,
@@ -1407,7 +1714,10 @@ namespace openmc
       ESP_LOGI(kLogPrefix, "Entering write task loop\n");
       while (1)
       {
-        bool dirty = (sio::memory_card::committed_to_storage == false);
+        // The sector versions are authoritative; the boolean is a hint the
+        // flush protocol maintains. Checking versions here means a commit
+        // that raced the flag handling can never be silently dropped.
+        bool dirty = (sio::memory_card::committed_to_storage == false) || AnySectorDirty();
 
         if (dirty != led_on)
         {
@@ -1426,12 +1736,11 @@ namespace openmc
           bool quiet = (sio::event_ticks - sio::memory_card::last_write_tick) >= FLUSH_QUIET_TICKS;
           bool too_long = (now_ms - dirty_since_ms) >= FLUSH_MAX_DIRTY_MS;
 
-          if (!ready || loaded_file_path[0] == '\0')
-          {
-            sio::memory_card::committed_to_storage = true;
-            dirty_since_ms = 0;
-          }
-          else if (quiet || too_long)
+          // No silent discard when there is no card/SD: FlushPending()
+          // returns false for dirty-with-nowhere-to-go and the failure
+          // path below keeps retrying (and the LED on) until a mount
+          // either flushes or explicitly discards in LoadCardImpl.
+          if (quiet || too_long)
           {
             if (FlushPending())
             {
@@ -1450,16 +1759,43 @@ namespace openmc
           }
         }
 
-        if (sio::memory_card::game_id_updated)
+        // GameID consumption by generation: copy the buffer first, verify
+        // the generation did not move during the copy, and only then clear
+        // the flag. A transmission landing mid-copy mismatches the
+        // generation and is retried next loop with the new ID whole
+        // (clearing the flag before copying used to mix generations).
+        if (sio::memory_card::game_id_updated ||
+            sio::memory_card::game_id_generation != last_consumed_game_id_generation)
         {
+          uint32_t gen_snapshot = sio::memory_card::game_id_generation;
           __sync_synchronize();
-          sio::memory_card::game_id_updated = false;
-
           char gid[64];
-          strlcpy(gid, (const char *)sio::memory_card::game_id, sizeof(gid));
-          ESP_LOGI(kLogPrefix, "PicoStation GameID detected: %s\n", gid);
-          SwitchToGameID(gid);
+          size_t gid_len = 0;
+          for (size_t i = 0; i < sizeof(gid) - 1; i++)
+          {
+            char c = (char)sio::memory_card::game_id[i];
+            gid[gid_len++] = c;
+            if (c == '\0')
+            {
+              break;
+            }
+          }
+          gid[gid_len] = '\0';
+          __sync_synchronize();
+          if (sio::memory_card::game_id_generation == gen_snapshot)
+          {
+            last_consumed_game_id_generation = gen_snapshot;
+            sio::memory_card::game_id_updated = false;
+            ESP_LOGI(kLogPrefix, "PicoStation GameID detected: %s\n", gid);
+            SwitchToGameID(gid);
+          }
         }
+
+        // Bounded retry of a failed GameID switch (transient SD/folder/
+        // create/load failure). SwitchToGameID re-remembers on failure and
+        // clears the pending ID on success; the ceiling stops the loop
+        // until a fresh GameID or a remount resets the budget.
+        TickPendingGameIDRetry((uint32_t)system::timer::timestamp);
 
         while (sio::memory_card::trace_read_idx != sio::memory_card::trace_write_idx)
         {
@@ -1503,6 +1839,14 @@ namespace openmc
       }
       bool was_mounted = (loaded_file_path[0] != '\0');
       sio::SetMemoryCardEmulation(false);
+      if (was_mounted && AnySectorDirty())
+      {
+        // A commit landed between the flush and the disable: its data is
+        // only in RAM, so keep the card mounted instead of losing it.
+        ESP_LOGE(kLogPrefix, "UnloadCard: a write landed while disabling; card kept mounted.\n");
+        sio::SetMemoryCardEmulation(true);
+        return false;
+      }
       loaded_file_path[0] = '\0';
       if (was_mounted)
       {

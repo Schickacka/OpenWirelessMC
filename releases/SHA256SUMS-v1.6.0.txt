@@ -1,0 +1,4 @@
+851b253d20a083e2588345ef739cc02d03ba712e6531f47c0e5e94ad57f24c6c  OpenWirelessMC_v1.6.0_Complete_Package.zip
+5819c50ab152b31c069b180a63f73a36c84199d753f597be31bafa5a7b2a3b8d  firmware_v1.6.0.bin
+5819c50ab152b31c069b180a63f73a36c84199d753f597be31bafa5a7b2a3b8d  v1.6.0_package/firmware_v1.6.0.bin
+d6d0297013553cbef30d86c8ec84ee56db9dab81c75094a04f9d1df4b06937f4  v1.6.0_package/sdcard_assets.zip

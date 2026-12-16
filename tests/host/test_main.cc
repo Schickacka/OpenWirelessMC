@@ -1,12 +1,16 @@
 #include "storage/storage.h"
 #include "storage/game_lookup.h"
 #include "storage/config.h"
+#include "storage/ps1_empty_card.h"
 #include "system/settings.h"
+#include "playstation/sio.h"
+#include "playstation/sio_memory_card.h"
 #include "nvs.h"
 #include <assert.h>
 #include <string.h>
 #include <stdio.h>
 #include <unistd.h>
+#include <pthread.h>
 #include <sys/stat.h>
 
 #define CHECK(cond) do { if (!(cond)) { fprintf(stderr, "ASSERT FAILED: %s at %s:%d\n", #cond, __FILE__, __LINE__); assert(cond); } } while(0)
@@ -297,6 +301,251 @@ void test_29_config_txt_import()
   nvs_test_reset();
 }
 
+// 1.5.4-beta1: NormalizeGameID bounded scan, exact-5 serial boundary.
+void test_30_normalize_game_id_boundaries()
+{
+  char out[64];
+  CHECK(NormalizeGameID("SLUS-00421", out, sizeof(out)) == true);
+  CHECK(strcmp(out, "SLUS-00421") == 0);
+  CHECK(NormalizeGameID("cdrom:\\SLUS_004.21;1", out, sizeof(out)) == true);
+  CHECK(strcmp(out, "SLUS-00421") == 0);
+  CHECK(NormalizeGameID("SLUS_012.34", out, sizeof(out)) == true);
+  CHECK(strcmp(out, "SLUS-01234") == 0);
+  CHECK(NormalizeGameID("slus00421", out, sizeof(out)) == true);
+  CHECK(strcmp(out, "SLUS-00421") == 0);
+  CHECK(NormalizeGameID("SLUS-00421.mcd", out, sizeof(out)) == true);
+  CHECK(NormalizeGameID("SLUS-00421-3.mcd", out, sizeof(out)) == true);
+  CHECK(strcmp(out, "SLUS-00421") == 0);
+
+  // False positives the old >=3-digits scanner accepted.
+  CHECK(NormalizeGameID("save2024", out, sizeof(out)) == false);
+  CHECK(NormalizeGameID("SLUS-0042", out, sizeof(out)) == false);
+  CHECK(NormalizeGameID("SLUS-004211", out, sizeof(out)) == false);
+  CHECK(NormalizeGameID("XSLUS-00421", out, sizeof(out)) == false);
+  CHECK(NormalizeGameID("SLUS-00421X", out, sizeof(out)) == false);
+  CHECK(NormalizeGameID("", out, sizeof(out)) == false);
+  CHECK(NormalizeGameID(NULL, out, sizeof(out)) == false);
+
+  // Exact-size heap buffers: the old p[1..3] reads past the NUL were OOB
+  // here (ASan redzone). Must simply return false without touching them.
+  const char *shorts[] = {"A", "AB", "AB1", "SLU", "SLUS-", "SLUS-1"};
+  for (size_t i = 0; i < sizeof(shorts) / sizeof(shorts[0]); i++)
+  {
+    size_t n = strlen(shorts[i]) + 1;
+    char *exact = new char[n];
+    memcpy(exact, shorts[i], n);
+    CHECK(NormalizeGameID(exact, out, sizeof(out)) == false);
+    delete[] exact;
+  }
+}
+
+// Simulate exactly what Core 1 Commit() does to the shared state.
+static void SimulateCore1Commit(unsigned sector)
+{
+  openmc::sio::memory_card::memory_card_ram[sector * kCardSectorSize + 3] =
+      (uint8_t)(openmc::sio::memory_card::memory_card_ram[sector * kCardSectorSize + 3] + 1);
+  openmc::sio::memory_card::sector_version[sector]++;
+  openmc::sio::memory_card::commit_generation++;
+  openmc::sio::memory_card::committed_to_storage = false;
+}
+
+// 1.5.4-beta1: FlushPending without the catastrophic permanent-pending bug.
+void test_31_flush_pending_no_card_and_dirty()
+{
+  CHECK(MountBootCard(0) == true);
+  // Clean flush is a no-op success.
+  CHECK(FlushPending() == true);
+
+  // Core 1 write, then flush: succeeds and clears dirty. A second flush
+  // (and a flush after another simulated commit) must also succeed: the
+  // flag must never stay permanently "pending" after a good write.
+  SimulateCore1Commit(5);
+  CHECK(FlushPending() == true);
+  CHECK(openmc::sio::memory_card::committed_to_storage == true);
+  CHECK(FlushPending() == true);
+  SimulateCore1Commit(6);
+  CHECK(FlushPending() == true);
+  CHECK(openmc::sio::memory_card::committed_to_storage == true);
+
+  // Dirty with no card mounted: failure, dirty state preserved (never a
+  // silent discard inside FlushPending).
+  CHECK(UnloadCard() == true);
+  CHECK(loaded_file_path[0] == '\0');
+  SimulateCore1Commit(7);
+  CHECK(FlushPending() == false);
+  CHECK(openmc::sio::memory_card::committed_to_storage == false);
+
+  // Loading a card with nothing mounted is the caller's explicit discard
+  // decision (LoadCardImpl logs it): the load proceeds and ends clean.
+  CHECK(MountBootCard(0) == true);
+  CHECK(FlushPending() == true);
+}
+
+// Truncates the target the moment LoadCardImpl disables emulation (it is
+// then inside the hot-swap settle, before the fread loop starts).
+static char g_short_read_target[512];
+static void *ShortReadTruncator(void *)
+{
+  while (*(volatile bool *)&openmc::sio::memory_card_enabled)
+  {
+    usleep(1000);
+  }
+  ::truncate(g_short_read_target, 1000);
+  return NULL;
+}
+
+// 1.5.4-beta1: mid-load short read never serves a torn RAM image.
+void test_32_load_card_short_read_recovery()
+{
+  CHECK(MountBootCard(0) == true);
+  openmc::sio::memory_card::memory_card_ram[200] = 0xAB;
+
+  EnsureDirectoryPublic("MemoryCards/PS1/BOOT");
+  char target[kCardPathMax];
+  snprintf(target, sizeof(target), "%s/MemoryCards/PS1/BOOT/ShortRead-1.mcd", base_path);
+  CHECK(CreateBlankFormattedCard(target) == true);
+  {
+    struct stat st;
+    CHECK(stat(target, &st) == 0 && st.st_size == (off_t)kCardSizeBytes);
+  }
+  strlcpy(g_short_read_target, target, sizeof(g_short_read_target));
+
+  pthread_t th;
+  CHECK(pthread_create(&th, NULL, ShortReadTruncator, NULL) == 0);
+  CHECK(LoadCardFromFile(target, openmc::sio::memory_card::memory_card_ram) == false);
+  pthread_join(th, NULL);
+
+  // Recovery contract: path cleared, emulation stays DISABLED, RAM holds
+  // the safe blank template (marker gone, tail 0xFF), nothing torn served.
+  CHECK(loaded_file_path[0] == '\0');
+  CHECK(openmc::sio::memory_card_enabled == false);
+  CHECK(memcmp(openmc::sio::memory_card::memory_card_ram, ps1_empty_card, sizeof(ps1_empty_card)) == 0);
+  CHECK(openmc::sio::memory_card::memory_card_ram[kCardSizeBytes - 1] == 0xFF);
+  CHECK(openmc::sio::memory_card::memory_card_ram[200] != 0xAB);
+  CHECK(FlushPending() == true);
+
+  // A subsequent good load re-enables emulation normally.
+  CHECK(MountBootCard(0) == true);
+  CHECK(openmc::sio::memory_card_enabled == true);
+}
+
+// 1.5.4-beta1: wrong-size game card goes to .invalid, never truncated by wb.
+void test_33_create_game_card_wrong_size_quarantined()
+{
+  EnsureDirectoryPublic("MemoryCards/PS1/SCUS-77777");
+  char card[kCardPathMax];
+  snprintf(card, sizeof(card), "%s/MemoryCards/PS1/SCUS-77777/SCUS-77777-1.mcd", base_path);
+  unlink(card);
+  FILE *f = fopen(card, "wb");
+  CHECK(f != NULL);
+  fputs("short-copy", f);
+  fclose(f);
+
+  char out_path[kCardPathMax];
+  char out_folder[64];
+  bool exists = true;
+  CHECK(CreateGameCardForID("SCUS-77777", 1, out_path, sizeof(out_path), out_folder, sizeof(out_folder), &exists) == true);
+  CHECK(exists == false);
+
+  struct stat st;
+  CHECK(stat(card, &st) == 0 && st.st_size == (off_t)kCardSizeBytes);
+  char invalid[kCardPathMax + 16];
+  snprintf(invalid, sizeof(invalid), "%s.invalid", card);
+  CHECK(stat(invalid, &st) == 0 && st.st_size == 10);
+}
+
+// 1.5.4-beta1: a failed switch (storage ready) is remembered and retried
+// through the pending path (here via remount -> ApplyPendingGameID, the
+// same entry Task_Write's bounded retry uses).
+void test_34_switch_failure_remembered_and_retried()
+{
+  EnsureDirectoryPublic("MemoryCards/PS1");
+  char blocker[kCardPathMax];
+  snprintf(blocker, sizeof(blocker), "%s/MemoryCards/PS1/SLUS-77777", base_path);
+  unlink(blocker);
+  FILE *f = fopen(blocker, "wb");
+  CHECK(f != NULL);
+  fputs("not a dir", f);
+  fclose(f);
+
+  CHECK(SwitchToGameID("cdrom:\\SLUS_777.77;1") == false);
+
+  // The failed switch must have been remembered: once the blocker is gone,
+  // the pending entry point (also used by RemountSD and Task_Write's
+  // bounded retry) completes the switch without a new GameID arriving.
+  unlink(blocker);
+  CHECK(ApplyPendingGameID() == true);
+  CHECK(strstr(loaded_file_path, "SLUS-77777-1.mcd") != NULL);
+
+  CHECK(MountBootCard(0) == true);
+}
+
+void test_35_pending_game_id_retry_reset_on_new_id()
+{
+  EnsureDirectoryPublic("MemoryCards/PS1");
+  char blocker1[kCardPathMax];
+  snprintf(blocker1, sizeof(blocker1), "%s/MemoryCards/PS1/SLUS-55551", base_path);
+  unlink(blocker1);
+  FILE *f1 = fopen(blocker1, "wb");
+  CHECK(f1 != NULL);
+  fputs("not a dir", f1);
+  fclose(f1);
+
+  CHECK(SwitchToGameID("cdrom:\\SLUS_555.51;1") == false);
+
+  uint32_t now = 0xFFFFF000u;
+  CHECK(TickPendingGameIDRetry(now) == false);
+  for (int i = 0; i < 24; i++)
+  {
+    now += 5000u;
+    CHECK(TickPendingGameIDRetry(now) == true);
+  }
+  now += 5000u;
+  CHECK(TickPendingGameIDRetry(now) == false);
+
+  char blocker2[kCardPathMax];
+  snprintf(blocker2, sizeof(blocker2), "%s/MemoryCards/PS1/SLUS-55552", base_path);
+  unlink(blocker2);
+  FILE *f2 = fopen(blocker2, "wb");
+  CHECK(f2 != NULL);
+  fputs("not a dir", f2);
+  fclose(f2);
+
+  CHECK(SwitchToGameID("cdrom:\\SLUS_555.52;1") == false);
+  unlink(blocker2);
+
+  CHECK(TickPendingGameIDRetry(now) == false);
+  now += 5000u;
+  CHECK(TickPendingGameIDRetry(now) == true);
+  CHECK(strstr(loaded_file_path, "SLUS-55552-1.mcd") != NULL);
+
+  unlink(blocker1);
+  CHECK(MountBootCard(0) == true);
+}
+
+// 1.5.4-beta3: titles.db coverage for the newly added Redump serials and
+// the project serial, read through the same path the web upload uses.
+void test_36_titles_db_required_serials_lookup()
+{
+  GameMatch matches[kMaxGameMatches];
+  size_t count = 0;
+
+  CHECK(LookupGameByName("SLES-02080", matches, kMaxGameMatches, &count) == true);
+  CHECK(count == 1);
+  CHECK(strcmp(matches[0].id, "SLES-02080") == 0);
+  CHECK(strlen(matches[0].title) > 0);
+  CHECK(matches[0].confidence == 100);
+
+  count = 0;
+  CHECK(LookupGameByName("SLES-32080", matches, kMaxGameMatches, &count) == true);
+  CHECK(strcmp(matches[0].id, "SLES-32080") == 0);
+
+  count = 0;
+  CHECK(LookupGameByName("PICO-00001", matches, kMaxGameMatches, &count) == true);
+  CHECK(strcmp(matches[0].id, "PICO-00001") == 0);
+  CHECK(strcmp(matches[0].title, "PicoStation") == 0);
+}
+
 int main()
 {
   strcpy(base_path, "tests_sdcard");
@@ -350,6 +599,13 @@ int main()
   test_27_place_preserves_channel_number();
   test_28_config_nvs_roundtrip();
   test_29_config_txt_import();
+  test_30_normalize_game_id_boundaries();
+  test_31_flush_pending_no_card_and_dirty();
+  test_32_load_card_short_read_recovery();
+  test_33_create_game_card_wrong_size_quarantined();
+  test_34_switch_failure_remembered_and_retried();
+  test_35_pending_game_id_retry_reset_on_new_id();
+  test_36_titles_db_required_serials_lookup();
   printf("All test_main tests passed successfully.\n");
   return 0;
 }

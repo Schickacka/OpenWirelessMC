@@ -81,6 +81,17 @@ namespace openmc
             extern uint8_t game_id[256];
             extern uint8_t game_id_length;
             extern volatile bool game_id_updated;
+            // Monotonic generation: incremented by Core 1 on every GameID
+            // publication, after the buffer and its NUL are fully written.
+            // Core 0 snapshots it around the copy so a transmission that
+            // lands mid-copy is detected by generation mismatch instead of
+            // trusting the boolean flag alone.
+            extern volatile uint32_t game_id_generation;
+            // Monotonic generation: incremented by Core 1 in Commit() for
+            // every sector change, before committed_to_storage is cleared.
+            // Lets FlushPending tell "a write landed during the flush" from
+            // "still quiet" without a permanent-pending false positive.
+            extern volatile uint32_t commit_generation;
 
             extern uint64_t volatile last_tick;
             extern uint64_t volatile last_write_tick;

@@ -20,6 +20,10 @@ namespace openmc
         extern uint8_t SPDR;
         extern bool selected;
         extern bool enabled;
+        // True only after InstallInterrupt() has routed the SEL IRQ to this
+        // handler. SetMemoryCardEmulation(true) must not arm the pin IRQ
+        // before that, or a SEL edge can fire with no/bare handler behind it.
+        extern volatile bool interrupt_installed;
         extern uint8_t last_abort_reason;
         extern volatile uint32_t sel_glitch_count;
 

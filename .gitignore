@@ -32,3 +32,6 @@ tests_sdcard/
 tests/host/tests_sdcard/
 *.exe
 *.o
+
+# Builds beta locais
+build_beta/

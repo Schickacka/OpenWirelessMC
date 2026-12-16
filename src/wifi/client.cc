@@ -88,29 +88,49 @@ namespace openmc
 
             bool Init(void)
             {
+                // No ESP_ERROR_CHECK anywhere in Wi-Fi init: a transient
+                // NVS/Wi-Fi failure must log and return false so main() can
+                // fall back (rescue AP or no network) with the memory card
+                // emulation on Core 1 untouched, never abort()/reboot.
                 // Initialize NVS
                 esp_err_t ret = nvs_flash_init();
                 if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND)
                 {
-                    ESP_ERROR_CHECK(nvs_flash_erase());
-                    ret = nvs_flash_init();
+                    ret = nvs_flash_erase();
+                    if (ret == ESP_OK)
+                    {
+                        ret = nvs_flash_init();
+                    }
                 }
-                ESP_ERROR_CHECK(ret);
+                if (ret != ESP_OK)
+                {
+                    ESP_LOGE(kLogPrefix, "Wi-Fi STA init: NVS unavailable (0x%x); network disabled, memory card unaffected", ret);
+                    return false;
+                }
 
                 ESP_LOGI(kLogPrefix, "ESP_WIFI_MODE_STA");
 
                 s_wifi_event_group = xEventGroupCreate();
+                if (!s_wifi_event_group)
+                {
+                    ESP_LOGE(kLogPrefix, "Wi-Fi STA init: event group creation failed; network disabled");
+                    return false;
+                }
 
                 ret = esp_netif_init();
                 if (ret != ESP_OK && ret != ESP_ERR_INVALID_STATE)
                 {
-                    ESP_ERROR_CHECK(ret);
+                    ESP_LOGE(kLogPrefix, "Wi-Fi STA init: esp_netif_init failed (0x%x)", ret);
+                    vEventGroupDelete(s_wifi_event_group);
+                    return false;
                 }
 
                 ret = esp_event_loop_create_default();
                 if (ret != ESP_OK && ret != ESP_ERR_INVALID_STATE)
                 {
-                    ESP_ERROR_CHECK(ret);
+                    ESP_LOGE(kLogPrefix, "Wi-Fi STA init: event loop failed (0x%x)", ret);
+                    vEventGroupDelete(s_wifi_event_group);
+                    return false;
                 }
 
                 esp_netif_t *sta_netif = esp_netif_create_default_wifi_sta();
@@ -120,12 +140,36 @@ namespace openmc
                 }
 
                 wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
-                ESP_ERROR_CHECK(esp_wifi_init(&cfg));
+                ret = esp_wifi_init(&cfg);
+                if (ret != ESP_OK)
+                {
+                    ESP_LOGE(kLogPrefix, "Wi-Fi STA init: esp_wifi_init failed (0x%x)", ret);
+                    if (sta_netif) esp_netif_destroy(sta_netif);
+                    vEventGroupDelete(s_wifi_event_group);
+                    return false;
+                }
 
-                esp_event_handler_instance_t instance_any_id;
-                esp_event_handler_instance_t instance_got_ip;
-                ESP_ERROR_CHECK(esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &event_handler, NULL, &instance_any_id));
-                ESP_ERROR_CHECK(esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &event_handler, NULL, &instance_got_ip));
+                esp_event_handler_instance_t instance_any_id = NULL;
+                esp_event_handler_instance_t instance_got_ip = NULL;
+                ret = esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &event_handler, NULL, &instance_any_id);
+                if (ret != ESP_OK)
+                {
+                    ESP_LOGE(kLogPrefix, "Wi-Fi STA init: handler register (WIFI_EVENT) failed (0x%x)", ret);
+                    esp_wifi_deinit();
+                    if (sta_netif) esp_netif_destroy(sta_netif);
+                    vEventGroupDelete(s_wifi_event_group);
+                    return false;
+                }
+                ret = esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &event_handler, NULL, &instance_got_ip);
+                if (ret != ESP_OK)
+                {
+                    ESP_LOGE(kLogPrefix, "Wi-Fi STA init: handler register (IP_EVENT) failed (0x%x)", ret);
+                    esp_event_handler_instance_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID, instance_any_id);
+                    esp_wifi_deinit();
+                    if (sta_netif) esp_netif_destroy(sta_netif);
+                    vEventGroupDelete(s_wifi_event_group);
+                    return false;
+                }
 
                 wifi_config_t wifi_config;
                 memset(&wifi_config, 0, sizeof(wifi_config));
@@ -142,10 +186,23 @@ namespace openmc
                 wifi_config.sta.pmf_cfg.capable = true;
                 wifi_config.sta.pmf_cfg.required = false;
 
-                ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
-                ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
-                s_retry_num = 0;
-                ESP_ERROR_CHECK(esp_wifi_start());
+                ret = esp_wifi_set_mode(WIFI_MODE_STA);
+                if (ret == ESP_OK) ret = esp_wifi_set_config(WIFI_IF_STA, &wifi_config);
+                if (ret == ESP_OK)
+                {
+                    s_retry_num = 0;
+                    ret = esp_wifi_start();
+                }
+                if (ret != ESP_OK)
+                {
+                    ESP_LOGE(kLogPrefix, "Wi-Fi STA init: start configuration failed (0x%x)", ret);
+                    esp_event_handler_instance_unregister(IP_EVENT, IP_EVENT_STA_GOT_IP, instance_got_ip);
+                    esp_event_handler_instance_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID, instance_any_id);
+                    esp_wifi_deinit();
+                    if (sta_netif) esp_netif_destroy(sta_netif);
+                    vEventGroupDelete(s_wifi_event_group);
+                    return false;
+                }
                 esp_wifi_set_ps(WIFI_PS_NONE); // Disable modem sleep: rock-solid web server & instant mDNS
 
                 ESP_LOGI(kLogPrefix, "Init finished. Waiting for connection...");
@@ -170,8 +227,16 @@ namespace openmc
                 if (!connected)
                 {
                     // Clean up handlers only when STA completely failed and we fall back to AP
-                    ESP_ERROR_CHECK(esp_event_handler_instance_unregister(IP_EVENT, IP_EVENT_STA_GOT_IP, instance_got_ip));
-                    ESP_ERROR_CHECK(esp_event_handler_instance_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID, instance_any_id));
+                    esp_err_t unreg_ret = esp_event_handler_instance_unregister(IP_EVENT, IP_EVENT_STA_GOT_IP, instance_got_ip);
+                    if (unreg_ret != ESP_OK)
+                    {
+                        ESP_LOGW(kLogPrefix, "Wi-Fi STA cleanup: unregister IP handler failed (0x%x), continuing", unreg_ret);
+                    }
+                    unreg_ret = esp_event_handler_instance_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID, instance_any_id);
+                    if (unreg_ret != ESP_OK)
+                    {
+                        ESP_LOGW(kLogPrefix, "Wi-Fi STA cleanup: unregister WIFI handler failed (0x%x), continuing", unreg_ret);
+                    }
                     vEventGroupDelete(s_wifi_event_group);
 
                     ESP_LOGI(kLogPrefix, "Cleaning up STA interface for fallback...");

@@ -103,16 +103,31 @@ namespace openmc
         // Isso garante que o PS1 encontre o Memory Card pronto em ~250ms de boot,
         // muito antes da animação da Sony terminar (~5-6s).
         // =========================================================================
+        // Arming order: state machine and pins first (IRQ still masked),
+        // then stall + interrupt hook/routing (pin IRQ still masked), then
+        // Core 1, and only then the final IRQ arm. Arming the pin earlier
+        // could fire a SEL edge into a handler that does not exist yet.
         sio::Init();       // Init the SIO state machine to a default state.
-        spi::Init();       // Setup the pins for bitbanged SPI
-        spi::Enable();     // Enable SPI
-        SetupInterrupts(); // Create a task to install our interrupt handler on Core 1
+        spi::Init();       // Setup the pins for bitbanged SPI (SEL IRQ masked)
 
         core0_stall_init();
-        start_app_cpu();   // Inicia o Core 1 baremetal para responder ao PS1
+        SetupInterrupts(); // Install Core 1 hook + routing; pin IRQ stays masked
 
-        int64_t sio_ready_time_ms = esp_timer_get_time() / 1000LL;
-        ESP_LOGI(kLogPrefix, ">>> PS1 MEMORY CARD ONLINE & READY! Boot time: %lld ms <<<", sio_ready_time_ms);
+        sio::core1_online = start_app_cpu(); // Inicia o Core 1 baremetal para responder ao PS1
+        if (sio::core1_online)
+        {
+            // Final arm: honor whatever storage::Init() left mounted (or
+            // disabled it when the SD was unavailable at boot).
+            sio::SetMemoryCardEmulation(sio::memory_card_enabled);
+
+            int64_t sio_ready_time_ms = esp_timer_get_time() / 1000LL;
+            ESP_LOGI(kLogPrefix, ">>> PS1 MEMORY CARD ONLINE & READY! Boot time: %lld ms <<<", sio_ready_time_ms);
+        }
+        else
+        {
+            ESP_LOGE(kLogPrefix, "FAILED to start Core 1 baremetal CPU: SIO memory card emulation is OFFLINE (see /api/status sio_online=false). The console will not see a memory card.");
+            sio::SetMemoryCardEmulation(false);
+        }
 
         // Auto-write task
         xTaskCreatePinnedToCore(storage::Task_Write, "write_task_core_0", FILE_WRITE_TASK_SIZE, NULL, 0, NULL, 0);

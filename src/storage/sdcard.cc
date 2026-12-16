@@ -55,7 +55,7 @@ namespace openmc
                 // Options for mounting the filesystem.
                 esp_vfs_fat_sdmmc_mount_config_t mount_config = {
                     .format_if_mount_failed = false,
-                    .max_files = 5,
+                    .max_files = 8,
                     .allocation_unit_size = 16 * 1024};
 
                 host.slot = VSPI_HOST;
@@ -76,6 +76,10 @@ namespace openmc
                     .sclk_io_num = kSDPin_CLK,
                     .quadwp_io_num = -1,
                     .quadhd_io_num = -1,
+                    .data4_io_num = -1,
+                    .data5_io_num = -1,
+                    .data6_io_num = -1,
+                    .data7_io_num = -1,
                     .max_transfer_sz = 4000,
                     .flags = SPICOMMON_BUSFLAG_MASTER,
                     .intr_flags = 0};
